@@ -918,26 +918,33 @@ def test_tltw_partial_priority_and_other_orders():
 
 
 def test_tqqq_reuses_token_and_prints_the_http_reason():
-    """Do not mint over a token file. A broker failure prints the real line."""
+    """Reuse a valid ladder token. A rejected one is minted once."""
     directory = tempfile.mkdtemp()
     path = os.path.join(directory, "token.json")
     secret = "ladder-token-value"
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(
-            {"access_token": secret, "expires_at": 10, "saved_at": 5, "seq": 1},
+            {
+                "access_token": secret,
+                "expires_at": 9999999999,
+                "saved_at": 5,
+                "seq": 1,
+            },
             handle,
         )
     old_path = bot._TOKEN_PATH
     old_issue = bot._quiet_issue
     old_sleep = bot._sleep
+    old_held = gb._token
     bot._TOKEN_PATH = path
     bot._quiet_issue = lambda *_args: (_ for _ in ()).throw(AssertionError("mint"))
     bot._sleep = lambda delay: sleeps.append(delay)
     sleeps = []
+    gb._token = "other-token-value"
     os.environ["TQQQ_TOKEN_PATH"] = os.path.join(directory, "missing.json")
     try:
         assert tqqq._load_token() == secret
-        assert tqqq._issue_token("k" * 8, "s" * 8) == ""
+        assert tqqq._issue_token("k" * 8, "s" * 8) == secret
         saved_name = restore._NAME
         saved_file = restore._ARTIFACT_FILE
         token_env = os.environ.get("NHPLUG_TOKEN_PATH")
@@ -1048,6 +1055,82 @@ def test_tqqq_reuses_token_and_prints_the_http_reason():
         bot._TOKEN_PATH = old_path
         bot._quiet_issue = old_issue
         bot._sleep = old_sleep
+        gb._token = old_held
+
+
+def test_rejected_token_is_minted_once_and_saved():
+    """401 and IGW40043 mint one new token, save it, and the retry succeeds."""
+    directory = tempfile.mkdtemp()
+    ladder_path = os.path.join(directory, "ladder.json")
+    tqqq_path = os.path.join(directory, "tqqq.json")
+    stale = "stale-token-value"
+    fresh = "fresh-token-value"
+    newer = "newer-token-value"
+    with open(ladder_path, "w", encoding="utf-8") as handle:
+        json.dump(
+            {"access_token": stale, "expires_at": 9999999999, "saved_at": 1, "seq": 1},
+            handle,
+        )
+    old = (
+        bot._TOKEN_PATH,
+        gb._post,
+        gb._issue_token,
+        gb._token,
+        gb._key,
+        gb._secret,
+    )
+    bot._TOKEN_PATH = ladder_path
+    os.environ["TQQQ_TOKEN_PATH"] = tqqq_path
+    gb._key = "k" * 8
+    gb._secret = "s" * 8
+    gb._token = stale
+    gb._issue_token = tqqq._issue_token
+    calls = []
+    mode = {"reject": stale, "mint": fresh, "code": 400}
+
+    def fake_post(url, _body, headers):
+        if "oauth2/token" in url:
+            calls.append("issue")
+            return 200, {}, {"access_token": mode["mint"], "expires_in": 86400}
+        auth = headers.get("Authorization", "")
+        calls.append(auth)
+        if auth == "Bearer " + mode["reject"]:
+            return mode["code"], {}, {
+                "rsp_cd": "IGW40043",
+                "rsp_msg": "유효하지 않은 token 입니다.",
+            }
+        return 200, {}, {"rsp_cd": "00000", "rsp_msg": "ok"}
+
+    gb._post = fake_post
+    try:
+        status, _headers, payload = gb._post_bearer(gb.ACCTINFO_URL, b"{}", {})
+        assert status == 200, payload
+        assert calls == ["Bearer " + stale, "issue", "Bearer " + fresh]
+        saved = json.load(open(ladder_path, encoding="utf-8"))
+        own = json.load(open(tqqq_path, encoding="utf-8"))
+        assert saved["access_token"] == fresh
+        assert own["access_token"] == fresh
+        assert isinstance(saved["saved_at"], int)
+        assert gb._token == fresh
+        assert stale not in json.dumps(payload)
+        calls.clear()
+        mode["reject"] = fresh
+        mode["mint"] = newer
+        mode["code"] = 401
+        gb._token = fresh
+        status, _headers, payload = gb._post_bearer(gb.ACCTINFO_URL, b"{}", {})
+        assert status == 200, payload
+        assert calls == ["Bearer " + fresh, "issue", "Bearer " + newer]
+        assert calls.count("issue") == 1
+    finally:
+        (
+            bot._TOKEN_PATH,
+            gb._post,
+            gb._issue_token,
+            gb._token,
+            gb._key,
+            gb._secret,
+        ) = old
 
 
 def test_main_stops_before_broker():
@@ -1118,6 +1201,7 @@ def main():
         test_tltw_partial_priority_and_other_orders()
         test_workflows_and_restore_do_not_touch_ladder()
         test_tqqq_reuses_token_and_prints_the_http_reason()
+        test_rejected_token_is_minted_once_and_saved()
         test_main_stops_before_broker()
         print("OK tqqq")
     finally:
