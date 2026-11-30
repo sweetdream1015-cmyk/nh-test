@@ -1979,7 +1979,124 @@ def _fresh_exception_open(actions, opens, exc, state=None):
     return _exception_open(opens, exc, state)
 
 
-def _report(ticker, buys, sells, ignored, place, cancel, review, placed, cancelled):
+def _px_any(value):
+    """A price or quantity for a log line. Not an account, token, or body."""
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            value = float(text)
+        except ValueError:
+            return text
+    text = _px(value)
+    return text if text else "0"
+
+
+def _side_label(side):
+    if side == "buy":
+        return "BUY"
+    if side == "sell":
+        return "SELL"
+    return ""
+
+
+def _order_bits(rows, ticker=""):
+    """Sorted `BUY qty@price` words. Empty is `none`."""
+    bits = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        side = row.get("side")
+        label = _side_label(side)
+        if not label:
+            continue
+        name = row.get("ticker") or ticker
+        price = row.get("price")
+        if price is None and row.get("idx") is not None and name:
+            price = ladders._price_at(name, row["idx"])
+        qty = row.get("qty")
+        if qty is None and price is not None and name in ("NAIL", "KORU", "SOXL"):
+            cfg = _cfg(name)
+            if side == "sell":
+                qty = ladders._sell_shares(cfg)
+            else:
+                qty = cfg["buy_qty"](price)
+        if price is None:
+            continue
+        try:
+            sort_price = float(price)
+        except (TypeError, ValueError):
+            continue
+        bits.append((side, sort_price, qty, price, label))
+    bits.sort(key=lambda item: (item[0], item[1]))
+    if not bits:
+        return "none"
+    return " ".join(
+        "%s %s@%s" % (label, _px_any(qty), _px_any(price))
+        for _side, _sort, qty, price, label in bits
+    )
+
+
+def _order_log(ticker, side, price, qty, result):
+    """One order decision. `result` is placed, skipped, or failed."""
+    label = _side_label(side)
+    if not label or not ticker:
+        return
+    line = "ORDER %s %s %s qty %s %s" % (
+        ticker,
+        label,
+        _px_any(price),
+        _px_any(qty),
+        result,
+    )
+    if result == "failed":
+        info = _last_reject if isinstance(_last_reject, dict) else {}
+        code = info.get("rsp_cd") or "none"
+        line += " rsp_cd %s" % (code,)
+    print(line)
+
+
+def _review_note(reason, expected, actual, ticker=""):
+    return "reason %s expected %s actual %s" % (
+        reason,
+        _order_bits(expected, ticker),
+        _order_bits(actual, ticker),
+    )
+
+
+def _log_open_orders(ticker, orders):
+    mine = [
+        order
+        for order in orders or []
+        if isinstance(order, dict) and order.get("ticker") == ticker
+    ]
+    print("OPEN %s %s" % (ticker, _order_bits(mine)))
+
+
+def _log_anchor(ticker, pair):
+    if not isinstance(pair, dict) or not _valid_pair(ticker, pair.get("sell"), pair.get("buy")):
+        print("ANCHOR %s none" % (ticker,))
+        return
+    sell = ladders._price_at(ticker, pair["sell"])
+    buy = ladders._price_at(ticker, pair["buy"])
+    print(
+        "ANCHOR %s sell %s %s buy %s %s"
+        % (ticker, pair["sell"], _px_any(sell), pair["buy"], _px_any(buy))
+    )
+
+
+def _log_pass_book(opens, state):
+    """Open unexecuted rows and stored anchors. Logging only."""
+    tickers = state.get("tickers") if isinstance(state, dict) else {}
+    if not isinstance(tickers, dict):
+        tickers = {}
+    for ticker in ("NAIL", "KORU", "SOXL"):
+        _log_open_orders(ticker, opens)
+        _log_anchor(ticker, tickers.get(ticker))
+
+
+def _report(
+    ticker, buys, sells, ignored, place, cancel, review, placed, cancelled, review_note=""
+):
     print(f"{ticker} open buys {buys}")
     print(f"{ticker} open sells {sells}")
     print(f"{ticker} ignored {ignored}")
@@ -1989,6 +2106,8 @@ def _report(ticker, buys, sells, ignored, place, cancel, review, placed, cancell
     print(f"{ticker} cancelled {cancelled}")
     if review:
         print(f"NEEDS_REVIEW {ticker}")
+        if review_note:
+            print("NEEDS_REVIEW %s %s" % (ticker, review_note))
     else:
         print(f"{ticker} ok {'yes' if place == 0 and cancel == 0 else 'no'}")
 
@@ -3678,6 +3797,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
             {"side": side, "idx": idx} for side, idx in recent_levels
         ]
         review = False
+        review_note = ""
         place = []
         cancel = []
         remember = []
@@ -3685,6 +3805,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
         stored = None if report_only else _stored_pair(working, ticker)
         if stored is None:
             review = True
+            review_note = _review_note("no-anchor", [], mine, ticker)
         elif mode == "reset":
             pair = _anchor_fill_step(
                 ticker, stored, fills, set(working["handled"]), mult, working
@@ -3694,6 +3815,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
             ) or []
             if not place:
                 review = True
+                review_note = _review_note("empty-book", [], mine, ticker)
                 place = []
             elif ticker == "SOXL":
                 # An open order that already matches side, rung, and qty
@@ -3715,6 +3837,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                 )
                 if found is None:
                     review = True
+                    review_note = _review_note("unconfirmed-fill", missing, mine, ticker)
                 else:
                     sell_missing = [
                         item["idx"] for item in missing if item["side"] == "sell"
@@ -3727,6 +3850,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                     )
                     if stepped is None:
                         review = True
+                        review_note = _review_note("step", missing, mine, ticker)
                     else:
                         new_pair, desired = stepped
                         inquiry_levels = {
@@ -3756,6 +3880,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                 "place": [] if review else place,
                 "cancel": [] if review else cancel,
                 "review": review,
+                "review_note": review_note if review else "",
                 "indexes": None if review else indexes,
                 "remember": [] if review else remember,
             }
@@ -3813,6 +3938,10 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
         over = True
     if over:
         for plan in plans:
+            for item in plan["place"]:
+                _order_log(
+                    plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "skipped"
+                )
             _report(
                 plan["ticker"],
                 plan["buys"],
@@ -3823,11 +3952,14 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                 plan["review"],
                 0,
                 0,
+                plan.get("review_note", ""),
             )
+        _log_pass_book(opens, working)
         print("ERROR max_orders")
         return 1
 
     if live and _stop_for_guard():
+        _log_pass_book(opens, working)
         return 0
     if live and mode == "reset":
         actions["save_state"](_clean_state(working))
@@ -3850,11 +3982,13 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
 
     def _finish_reject():
         _save_progress()
+        _log_pass_book(opens, working)
         print("ERROR reject")
         return 1
 
     def _abort_unexpected(reason, ticker=None):
         print(_unexpected_line(reason, ticker))
+        _log_pass_book(opens, working)
         if rejected:
             _save_progress()
             print("ERROR reject")
@@ -3865,6 +3999,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
             return None
         if rejected:
             return _finish_reject()
+        _log_pass_book(opens, working)
         return 0
 
     for plan in plans:
@@ -3913,10 +4048,22 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                     return _abort_unexpected("inquiry", plan["ticker"])
                 if not cleared:
                     return _abort_unexpected("remain", plan["ticker"])
+        acted = False
         if touch and not ticker_failed:
+            acted = True
+            seen = 0
             for item in plan["place"]:
+                seen += 1
                 stopped = _guard_stop()
                 if stopped is not None:
+                    for rest in plan["place"][seen - 1 :]:
+                        _order_log(
+                            plan["ticker"],
+                            rest.get("side"),
+                            rest.get("price"),
+                            rest.get("qty"),
+                            "skipped",
+                        )
                     return stopped
                 if _recent_has(
                     working.get("recent_orders"),
@@ -3928,19 +4075,42 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                         _log_resting(
                             plan["ticker"], item["side"], item["price"], item["qty"]
                         )
+                    _order_log(
+                        plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "skipped"
+                    )
                     continue
                 exists = actions["exists"](plan["ticker"], item["side"], item["idx"])
                 if exists is None:
+                    _order_log(
+                        plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "failed"
+                    )
                     return _abort_unexpected("exists", plan["ticker"])
                 if exists:
+                    _order_log(
+                        plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "skipped"
+                    )
                     continue
                 result = actions["place"](plan["ticker"], item, counter)
                 if result is None:
+                    _order_log(
+                        plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "failed"
+                    )
                     if _note_reject():
                         ticker_failed = True
+                        for rest in plan["place"][seen:]:
+                            _order_log(
+                                plan["ticker"],
+                                rest.get("side"),
+                                rest.get("price"),
+                                rest.get("qty"),
+                                "skipped",
+                            )
                         break
                     return _abort_unexpected("place", plan["ticker"])
                 if result:
+                    _order_log(
+                        plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "placed"
+                    )
                     placed += 1
                     sent_any = True
                     _remember_placed(
@@ -3948,6 +4118,10 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                     )
                     if live:
                         actions["save_state"](_clean_state(working))
+                else:
+                    _order_log(
+                        plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "skipped"
+                    )
             # A partial ladder must not advance. The next run retries it.
             if not ticker_failed and mode == "intraday" and plan["remember"]:
                 _remember(working, plan["remember"])
@@ -3965,6 +4139,11 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                 )
                 if slot:
                     _mark_slot_done(working, slot, plan["ticker"], today)
+        if not acted:
+            for item in plan["place"]:
+                _order_log(
+                    plan["ticker"], item.get("side"), item.get("price"), item.get("qty"), "skipped"
+                )
         place_n = 0 if already else len(plan["place"])
         cancel_n = 0 if already or mode != "reset" else len(plan["cancel"])
         _report(
@@ -3977,6 +4156,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
             plan["review"],
             placed,
             cancelled,
+            plan.get("review_note", ""),
         )
         if deferred:
             print("DEFERRED " + plan["ticker"])
@@ -3988,6 +4168,14 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
     held = due[take_n:]
     settled_exception = not due
     if due and not chosen:
+        for exc in due:
+            _order_log(
+                exc["ticker"],
+                exc["side"],
+                exc["price"],
+                _exception_remaining(working, exc),
+                "skipped",
+            )
         print("DEFERRED exception")
         settled_exception = False
     elif chosen:
@@ -4005,18 +4193,22 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                     return _abort_unexpected("inquiry")
                 return _abort_unexpected("inquiry", exc["ticker"])
             if current:
+                _order_log(exc["ticker"], exc["side"], exc["price"], exc["qty"], "skipped")
                 continue
             left = _exception_remaining(working, exc)
             if left < 1:
                 continue
             if counter[0] >= _MAX_NEW:
+                _order_log(exc["ticker"], exc["side"], exc["price"], left, "skipped")
                 print("ERROR max_orders")
+                _log_pass_book(opens, working)
                 if rejected:
                     _save_progress()
                     print("ERROR reject")
                 return 1
             result = _call_place_exception(actions, counter, left, exc)
             if result is None:
+                _order_log(exc["ticker"], exc["side"], exc["price"], left, "failed")
                 if _log_reject():
                     # One standing order was rejected. Log it and keep
                     # going. Other tickers, and a later pass, still run.
@@ -4026,6 +4218,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                     _save_progress()
                 return _abort_unexpected("place", exc["ticker"])
             elif result:
+                _order_log(exc["ticker"], exc["side"], exc["price"], left, "placed")
                 sent_any = True
                 placed_n += 1
                 _mark_exception_resting(working, slot, today, now_kst, exc)
@@ -4033,8 +4226,17 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                 if number is not None:
                     _add_exception_order_no(working, exc, number)
             else:
+                _order_log(exc["ticker"], exc["side"], exc["price"], left, "skipped")
                 settled_exception = False
         if held:
+            for exc in held:
+                _order_log(
+                    exc["ticker"],
+                    exc["side"],
+                    exc["price"],
+                    _exception_remaining(working, exc),
+                    "skipped",
+                )
             print("DEFERRED exception")
             settled_exception = False
         if placed_n:
@@ -4050,6 +4252,7 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
         working["reset_done"][slot] = today
     if rejected:
         return _finish_reject()
+    _log_pass_book(opens, working)
     if report_only:
         print("OK report_only")
     else:

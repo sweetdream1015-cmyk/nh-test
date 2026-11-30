@@ -2079,7 +2079,9 @@ def test_unexpected_stop_names_reason_not_book():
         actions["exists"] = lambda *_args: exists_result
         actions["place"] = place
         code, out, world = _run(state, [resting], world, actions=actions)
-        assert "6.6" not in out
+        unexpected = [line for line in out.splitlines() if line.startswith("ERROR unexpected")]
+        assert unexpected
+        assert all("6.6" not in line and "991122" not in line for line in unexpected)
         assert "991122" not in out
         assert "SOXL open" not in out
         assert "KORU open" not in out
@@ -2125,7 +2127,7 @@ def test_unexpected_stop_names_reason_not_book():
     assert code == 1, out
     assert "ERROR unexpected exists KORU" in out
     assert world["placed"] == []
-    assert "6.6" not in out
+    assert all("6.6" not in line for line in out.splitlines() if line.startswith("ERROR unexpected"))
 
     world = {}
     actions = _actions(world)
@@ -2135,7 +2137,7 @@ def test_unexpected_stop_names_reason_not_book():
     assert code == 1, out
     assert "ERROR unexpected place KORU" in out
     assert world["placed"] == []
-    assert "6.6" not in out
+    assert all("6.6" not in line for line in out.splitlines() if line.startswith("ERROR unexpected"))
 
     class SecretError(Exception):
         pass
@@ -3263,6 +3265,98 @@ def test_exception_reject_does_not_stop_other_tickers():
     assert ("KORU", "buy", 11.3, 1) in second["placed"]
 
 
+def test_pass_logs_orders_opens_and_anchors():
+    """Reset logs each order, the unexecuted book, anchors, and review reasons."""
+    os.environ["LIVE_TICKERS"] = "NAIL"
+    os.environ.pop("LIVE_TRADING", None)
+    os.environ.pop("ORDER_TYPE", None)
+    os.environ.pop("MAX_QTY_MULT", None)
+    state = bot._clean_state(
+        {
+            "version": 2,
+            "tickers": {"NAIL": _pair("NAIL", 33, 28)},
+            "handled": [],
+            "exception_filled": True,
+            "exception_orders": {
+                "koru-buy-100-4.2": {
+                    "filled": True,
+                    "filled_qty": 100,
+                    "parts": {},
+                    "resting": {},
+                    "order_nos": [],
+                },
+                "soxl-buy-400-18-7-v2": {
+                    "filled": True,
+                    "filled_qty": 400,
+                    "parts": {},
+                    "resting": {},
+                    "order_nos": [],
+                },
+            },
+            "reset_done": {"09": "", "17": ""},
+        }
+    )
+    opens = [
+        {
+            "ticker": "NAIL",
+            "side": "buy",
+            "price": 28.0,
+            "qty": 10,
+            "orr_no": 7,
+            "key": _HANDLED,
+        }
+    ]
+    code, out, _world = _run(state, opens, {})
+    assert code == 0, out
+    assert "ORDER NAIL SELL 33 qty 10 skipped" in out
+    assert "ORDER NAIL SELL 36 qty 10 skipped" in out
+    assert "ORDER NAIL BUY 28 qty 10 skipped" in out
+    assert "ORDER NAIL BUY 26 qty 10 skipped" in out
+    assert "OPEN NAIL BUY 10@28" in out
+    assert "OPEN KORU none" in out
+    assert "OPEN SOXL none" in out
+    assert "ANCHOR NAIL sell 14 33 buy 12 28" in out
+    assert "NEEDS_REVIEW KORU reason no-anchor expected none actual none" in out
+    assert "7" not in "\n".join(
+        line for line in out.splitlines() if line.startswith("ORDER ") or line.startswith("OPEN ")
+    )
+
+    os.environ["LIVE_TRADING"] = "on"
+    code, out, world = _run(state, opens, {})
+    assert code == 0, out
+    assert world["placed"] == _tagged("NAIL", 33, 28)
+    assert "ORDER NAIL SELL 33 qty 10 placed" in out
+    assert "ORDER NAIL BUY 26 qty 10 placed" in out
+    assert "OPEN NAIL BUY 10@28" in out
+
+    def place(ticker, item, _counter):
+        bot._last_reject = {
+            "ticker": ticker,
+            "side": item["side"],
+            "price": item["price"],
+            "http": 400,
+            "rsp_cd": "E100",
+            "rsp_msg": "acct 20102999991 token secret-value",
+        }
+        return None
+
+    world = {}
+    actions = _actions(world)
+    actions["place"] = place
+    code, out, _world = _run(state, opens, world, actions=actions)
+    assert code == 1, out
+    assert "ORDER NAIL SELL 33 qty 10 failed rsp_cd E100" in out
+    assert "ORDER NAIL BUY 26 qty 10 skipped" in out
+    order_lines = [
+        line
+        for line in out.splitlines()
+        if line.startswith("ORDER ") or line.startswith("OPEN ") or line.startswith("ANCHOR ")
+    ]
+    assert order_lines
+    assert all("secret-value" not in line and "20102999991" not in line for line in order_lines)
+    os.environ.pop("LIVE_TRADING", None)
+
+
 def main():
     try:
         test_pairs_and_limits()
@@ -3290,6 +3384,7 @@ def main():
         test_soxl_monday_reset_plan()
         test_unexpected_stop_names_reason_not_book()
         test_workflows()
+        test_pass_logs_orders_opens_and_anchors()
     finally:
         bot._now_kst = _ORIG_NOW
         bot._STATE_PATH = _ORIG_STATE
