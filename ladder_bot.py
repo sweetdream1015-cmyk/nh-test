@@ -98,6 +98,11 @@ Spec fields used:
   open rows: ost_cns_dit 2; executions: ost_cns_dit 1
   oss_sby_dit_cd 1 sell / 2 buy, fc_orr_uit_pr, orr_qty, ny_cns_orr_qty,
   cns_qty, orr_no, orr_dt, fc_sec_trd_nat_cd
+  The 2026-11-19 spec adds optional ove_qty_dit_cd (해외주식수량구분코드,
+  length 1) with no listed values. It is not sent: a guessed code could
+  hide open orders. Rows may be Output_0 or a later Output_N list, and
+  quantities may be fractional. A reply that is not that shape is a
+  failure, not an empty book.
   Open orders are read for KST today, the US Eastern date, and the
   previous four weekdays. A blank remaining quantity is not zero.
 - POST /gbstock/order/v1/buy and /sell
@@ -1072,7 +1077,12 @@ def _load_token():
 def _save_token(token, expires_in):
     _save_json(
         _TOKEN_PATH,
-        {"access_token": token, "expires_at": time.time() + int(expires_in) - 300},
+        {
+            "access_token": token,
+            "expires_at": time.time() + int(expires_in) - 300,
+            "saved_at": int(time.time()),
+            "seq": 1,
+        },
     )
 
 
@@ -1091,10 +1101,11 @@ def _quiet_issue(key, secret):
         {"Content-Type": "application/x-www-form-urlencoded"},
     )
     if status != 200 or not isinstance(payload, dict):
-        _note_http("token", status, payload)
+        _note_fail("token", status, payload if isinstance(payload, dict) else {})
         return ""
     token = payload.get("access_token")
     if not isinstance(token, str) or not token.strip():
+        _note_fail("token", status, payload, transient=False)
         return ""
     expires_in = payload.get("expires_in", 86400)
     if not isinstance(expires_in, int):
@@ -1119,11 +1130,11 @@ def _pages(url, body, block):
                 extra["cts_flag"] = flag
         status, headers, payload = gb._post_bearer(url, gb._json_body(body), extra)
         if status != 200 or not isinstance(payload, dict):
-            _note_http("unexecuted", status, payload, _http_date(body))
+            _note_fail("unexecuted", status, payload, _http_date(body))
             return None
-        page, state = gb._list_rows(payload, block)
-        if page is None or state == "badtype":
-            _note_http("unexecuted", status, payload, _http_date(body))
+        page, state = gb._order_rows(payload, block)
+        if page is None or state in ("badtype", "missing"):
+            _note_fail("unexecuted", status, payload, _http_date(body), transient=False)
             return None
         new_cts = headers.get("cts", "").strip()
         new_flag = headers.get("cts_flag", "").strip()
@@ -1133,17 +1144,25 @@ def _pages(url, body, block):
         rsp_cd, rsp_msg = gb._rsp(payload)
         if not gb._needs_next(new_flag, new_cts, rsp_cd, prev):
             if new_flag.upper() == "Y" and not new_cts:
-                _note_http("unexecuted", status, payload, _http_date(body))
+                _note_fail(
+                    "unexecuted", status, payload, _http_date(body), transient=False
+                )
                 return None
             if rsp_cd in gb._CONTINUE and not new_cts and new_flag.upper() != "N":
-                _note_http("unexecuted", status, payload, _http_date(body))
+                _note_fail(
+                    "unexecuted", status, payload, _http_date(body), transient=False
+                )
                 return None
             if state == "absent" and not rows and not gb._empty_ok(rsp_msg):
+                _note_fail(
+                    "unexecuted", status, payload, _http_date(body), transient=False
+                )
                 return None
             return rows
         prev = new_cts
         cts = new_cts
         flag = new_flag
+    _note_fail("unexecuted", None, {}, _http_date(body))
     return None
 
 
@@ -4051,6 +4070,10 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
 
 
 _last_http = ""
+_last_transient = False
+# First broker pass is immediate. The next three waits are 15s, 45s, and 90s.
+_BROKER_BACKOFF = (15, 45, 90)
+_sleep = time.sleep
 
 
 def _http_date(body):
@@ -4068,19 +4091,89 @@ def _endpoint_name(kind):
     }.get(kind, "http")
 
 
+def _status_transient(status, payload):
+    """No response, 5xx, 429, or a rejected token. A bad payload is not."""
+    if status is None:
+        return True
+    if isinstance(status, bool) or not isinstance(status, int):
+        return False
+    if status == 429 or status >= 500:
+        return True
+    return gb._token_rejected(status, payload if isinstance(payload, dict) else {})
+
+
+def _key_names(payload):
+    return gb._key_names(payload)
+
+
 def _note_http(kind, status, payload, detail=""):
     """Remember one broker failure. The line has no token, key, or account."""
     global _last_http
-    rsp_cd, rsp_msg = gb._rsp(payload if isinstance(payload, dict) else {})
+    body = payload if isinstance(payload, dict) else {}
+    rsp_cd, rsp_msg = gb._rsp(body)
     status_text = "none" if status is None else str(status)
     extra = (" " + detail) if detail else ""
-    _last_http = "ERROR http %s%s status %s rsp_cd %s rsp_msg %s" % (
+    _last_http = "ERROR http %s%s status %s rsp_cd %s rsp_msg %s keys %s" % (
         _endpoint_name(kind),
         extra,
         status_text,
         rsp_cd or "none",
         rsp_msg or "none",
+        _key_names(body),
     )
+
+
+def _note_fail(kind, status, payload, detail="", transient=None):
+    """Record a broker failure and whether another attempt could help."""
+    global _last_transient
+    _note_http(kind, status, payload, detail)
+    if transient is None:
+        _last_transient = _status_transient(status, payload)
+    else:
+        _last_transient = bool(transient)
+
+
+def _retry_slot_open(now, delay, mode):
+    """True when a retry that sleeps `delay` seconds stays in this slot and guard."""
+    later = _as_kst(now) + timedelta(seconds=delay)
+    if _orders_blocked(later):
+        return False
+    if mode == "reset":
+        slot = _reset_slot(_as_kst(now))
+        if slot is None or _reset_slot(later) != slot:
+            return False
+    return True
+
+
+def _retry_transient(action, now_fn, mode):
+    """Call `action` once, then after 15s, 45s, and 90s while the failure is transient.
+
+    `action` returns ("ok", value), ("stop", value), or ("retry", value).
+    A non-transient failure stops immediately. A sleep that would leave
+    the reset slot or enter a time guard is not taken. Nothing here saves
+    state.
+    """
+    global _last_transient
+    last = ("stop", None)
+    for attempt, delay in enumerate((0,) + _BROKER_BACKOFF):
+        if attempt:
+            now = now_fn()
+            if not _retry_slot_open(now, delay, mode):
+                print("retry stopped time guard")
+                return ("stop", last[1])
+            print("retry %s" % (attempt,))
+            _sleep(delay)
+            if not _retry_slot_open(now_fn(), 0, mode):
+                print("retry stopped time guard")
+                return ("stop", last[1])
+        _last_transient = False
+        outcome = action()
+        last = outcome
+        if not isinstance(outcome, tuple) or not outcome or outcome[0] != "retry":
+            return outcome
+        if not _last_transient:
+            return ("stop", outcome[1])
+    return ("stop", last[1])
 
 
 def _die_http():
@@ -4151,32 +4244,49 @@ def _main_once():
     gb._secrets.extend((key, secret))
     gb._issue_token = _quiet_issue
     gb._emit = lambda name, status, payload: gb._rsp(payload)
-    token = _load_token() or _quiet_issue(key, secret)
-    if not token:
-        return _die_http(), False
-    gb._token = token
-    gb._secrets.append(token)
 
-    status, _headers, payload = gb._post_bearer(gb.ACCTINFO_URL, gb._json_body({}), {})
-    if status != 200:
-        _note_http("acctinfo", status, payload)
-        return _die_http(), False
-    account = gb._select_account(payload)
-    if not account:
-        # A requested suffix that is not in acctinfo must not fall through
-        # to another account. Unset suffix keeps the historical stop line.
-        if gb._account_suffix():
+    def _prepare():
+        token = _load_token() or _quiet_issue(key, secret)
+        if not token:
+            if not _last_http:
+                _note_fail("token", None, {})
+            return ("retry", None)
+        gb._token = token
+        if token not in gb._secrets:
+            gb._secrets.append(token)
+        status, _headers, payload = gb._post_bearer(
+            gb.ACCTINFO_URL, gb._json_body({}), {}
+        )
+        if status != 200:
+            _note_fail("acctinfo", status, payload)
+            return ("retry", None)
+        account = gb._select_account(payload)
+        if not account:
+            # A requested suffix that is not in acctinfo must not fall
+            # through to another account. Unset suffix keeps the old line.
+            if gb._account_suffix():
+                return ("stop", "missing")
+            return ("stop", "select")
+        if account not in gb._secrets:
+            gb._secrets.append(account)
+        opens = _inquiry(account, now_kst, "open")
+        fills = _inquiry(account, now_kst, "fill")
+        if opens is None or fills is None:
+            if not _last_http:
+                _note_fail("unexecuted", None, {}, transient=False)
+            return ("retry", None)
+        return ("ok", (account, opens, fills))
+
+    kind, prepared = _retry_transient(_prepare, _now_kst, mode)
+    if kind != "ok":
+        if prepared == "missing":
             print("ERROR account not found")
             return 1, False
-        print(_unexpected_line("select"))
-        return 1, False
-    if account not in gb._secrets:
-        gb._secrets.append(account)
-
-    opens = _inquiry(account, now_kst, "open")
-    fills = _inquiry(account, now_kst, "fill")
-    if opens is None or fills is None:
+        if prepared == "select":
+            print(_unexpected_line("select"))
+            return 1, False
         return _die_http(), False
+    account, opens, fills = prepared
 
     state = _load_state()
     if mode == "cancel-dup":

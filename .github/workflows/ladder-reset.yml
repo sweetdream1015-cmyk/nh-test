@@ -89,6 +89,13 @@ jobs:
           restore-keys: |
             nhplug-token-
 
+      # issue_comment cannot save the cache. Keep the newer saved_at.
+      - name: Restore saved access token
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NHPLUG_TOKEN_PATH: .nhplug-token/token.json
+        run: python3 restore_token.py
+
       - name: Restore ladder state
         uses: actions/cache@v4
         with:
@@ -136,5 +143,15 @@ jobs:
           name: ladder-state
           path: .ladder-state/state.json
           retention-days: 30
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+      - name: Upload access token
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nhplug-token
+          path: .nhplug-token/token.json
+          retention-days: 1
           include-hidden-files: true
           if-no-files-found: ignore

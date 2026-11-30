@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from urllib.request import Request
@@ -2848,6 +2849,208 @@ def test_order_guard_follows_us_eastern():
     assert _et_clock(_kst(2027, 3, 14, 16, 10)) == (3, 10)
 
 
+def _broker_row(**extra):
+    row = {
+        "iem_cd": "NAIL",
+        "fc_sec_trd_nat_cd": "200",
+        "oss_sby_dit_cd": "2",
+        "fc_orr_uit_pr": "28.00",
+        "orr_qty": "10",
+        "ny_cns_orr_qty": "10",
+        "cns_qty": "0",
+        "can_qty": "0",
+        "oss_ato_orr_sts_cd": "3",
+        "orr_no": "77",
+        "orr_dt": "20261130",
+    }
+    row.update(extra)
+    return row
+
+
+def test_unexecuted_shape_is_not_an_empty_book():
+    """A 200 without order rows is a logged failure, never no open orders."""
+    secret = "supersecret-token-value"
+    gb._secrets.append(secret)
+    box = {"status": 200, "payload": {}, "body": None}
+    old_post = gb._post_bearer
+
+    def post(_url, body, _extra):
+        box["body"] = json.loads(body.decode("utf-8"))["Input_0"]
+        return box["status"], {}, box["payload"]
+
+    gb._post_bearer = post
+    try:
+        box["payload"] = {
+            "rsp_cd": "IGW12345",
+            "rsp_msg": "해외주식수량구분코드 항목을 입력하세요. " + secret,
+            "traceId": "abc",
+            "access_token": secret,
+        }
+        rows = bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130", "act_no": "201"}, "Output_0")
+        assert rows is None
+        assert bot._last_transient is False
+        line = bot._last_http
+        assert "status 200" in line
+        assert "rsp_cd IGW12345" in line
+        assert "rsp_msg" in line and "입력하세요" in line
+        assert "keys " in line
+        keys = line.split("keys ", 1)[1]
+        assert "rsp_cd" in keys and "rsp_msg" in keys and "traceId" in keys
+        assert "access_token" not in line
+        assert secret not in line
+        assert "abc" not in line
+        assert "ove_qty_dit_cd" not in box["body"]
+
+        box["payload"] = {"rsp_cd": "00000", "rsp_msg": "조회가 완료되었습니다."}
+        assert bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130"}, "Output_0") == []
+
+        box["payload"] = {
+            "rsp_cd": "00000",
+            "rsp_msg": "조회가 완료되었습니다.",
+            "Output_0": {"tot": 1},
+            "Output_1": [_broker_row(orr_qty=10.5, ny_cns_orr_qty=10.25)],
+        }
+        rows = bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130"}, "Output_0")
+        assert rows is not None and len(rows) == 1
+        parsed = bot._parse_row(rows[0])
+        assert parsed["ticker"] == "NAIL"
+        assert parsed["qty"] == 10
+
+        box["payload"] = {
+            "rsp_cd": "00000",
+            "rsp_msg": "조회가 완료되었습니다.",
+            "Output_0": _broker_row(),
+        }
+        rows = bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130"}, "Output_0")
+        assert rows is not None and len(rows) == 1
+
+        box["payload"] = {
+            "rsp_cd": "00000",
+            "rsp_msg": "조회가 완료되었습니다.",
+            "Output_0": [{"foo": 1}],
+        }
+        assert bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130"}, "Output_0") is None
+        assert bot._last_transient is False
+
+        box["payload"] = {"rsp_cd": "00000", "rsp_msg": "조회가 완료되었습니다.", "Output_0": {"tot": 1}}
+        assert bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130"}, "Output_0") is None
+
+        box["status"] = 503
+        box["payload"] = {"rsp_cd": "E503", "rsp_msg": "down"}
+        assert bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130"}, "Output_0") is None
+        assert bot._last_transient is True
+        assert "status 503" in bot._last_http
+        assert "keys rsp_cd,rsp_msg" in bot._last_http
+
+        box["status"] = 429
+        box["payload"] = {"rsp_cd": "E429", "rsp_msg": "slow"}
+        assert bot._pages(gb.UNEXECUTED_URL, {"orr_dt": "20261130"}, "Output_0") is None
+        assert bot._last_transient is True
+    finally:
+        gb._post_bearer = old_post
+
+
+def test_transient_retry_does_not_save_or_leave_the_slot():
+    """15s, 45s, then 90s. A guard or a bad payload stops with no state write."""
+    sleeps = []
+    old_sleep = bot._sleep
+    bot._sleep = lambda delay: sleeps.append(delay)
+    try:
+        calls = {"n": 0}
+
+        def again():
+            calls["n"] += 1
+            bot._last_transient = True
+            bot._last_http = (
+                "ERROR http /gbstock/inquiry/v1/unexecuted status 503 "
+                "rsp_cd E503 rsp_msg down keys rsp_cd,rsp_msg"
+            )
+            return ("retry", None)
+
+        moment = _kst(2026, 11, 30, 18, 11)
+        (kind, _value), _out = _capture(
+            lambda: bot._retry_transient(again, lambda: moment, "reset")
+        )
+        assert kind == "stop"
+        assert calls["n"] == 4
+        assert sleeps == [15, 45, 90]
+
+        sleeps.clear()
+        calls["n"] = 0
+
+        def once():
+            calls["n"] += 1
+            bot._last_transient = False
+            return ("retry", None)
+
+        kind, _value = bot._retry_transient(once, lambda: moment, "reset")
+        assert kind == "stop" and calls["n"] == 1 and sleeps == []
+
+        sleeps.clear()
+        calls["n"] = 0
+        late = datetime(2026, 11, 30, 23, 59, 50, tzinfo=bot.KST)
+        _kind, out = _capture(
+            lambda: bot._retry_transient(again, lambda: late, "reset")
+        )
+        assert calls["n"] == 1
+        assert sleeps == []
+        assert "retry stopped time guard" in out
+
+        saved = {"n": 0}
+        old_token = bot._load_token
+        old_issue = bot._quiet_issue
+        old_save = bot._save_json
+        old_now = bot._now_kst
+        bot._now_kst = lambda: moment
+        bot._load_token = lambda: ""
+
+        def issue(_key, _secret):
+            bot._note_fail("token", 503, {"rsp_cd": "E503", "rsp_msg": "down"})
+            return ""
+
+        bot._quiet_issue = issue
+        bot._save_json = lambda *_args, **_kwargs: saved.__setitem__("n", saved["n"] + 1)
+        os.environ["LADDER_MODE"] = "reset"
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["NHPLUG_APP_KEY"] = "test-key"
+        os.environ["NHPLUG_APP_SECRET"] = "test-secret"
+        os.environ.pop("ORDER_TYPE", None)
+        os.environ.pop("LIVE_TRADING", None)
+        os.environ.pop("RESET_COMMENT", None)
+        os.environ.pop("NHPLUG_ACCOUNT_SUFFIX", None)
+        sleeps.clear()
+        try:
+            code, out = _capture(bot._main_once)
+        finally:
+            bot._load_token = old_token
+            bot._quiet_issue = old_issue
+            bot._save_json = old_save
+            bot._now_kst = old_now
+        assert code == (1, False), out
+        assert sleeps == [15, 45, 90]
+        assert saved["n"] == 0
+        assert "status 503" in out
+        assert "OK live" not in out
+        assert "reset_done" not in out
+    finally:
+        bot._sleep = old_sleep
+
+
+def test_saved_token_keeps_a_stamp():
+    directory = tempfile.mkdtemp()
+    path = os.path.join(directory, "token.json")
+    old = bot._TOKEN_PATH
+    bot._TOKEN_PATH = path
+    try:
+        bot._save_token("abc-token-value", 86400)
+        data = json.load(open(path, encoding="utf-8"))
+        assert data["access_token"] == "abc-token-value"
+        assert isinstance(data["saved_at"], int) and data["saved_at"] > 0
+        assert bot._load_token() == "abc-token-value"
+    finally:
+        bot._TOKEN_PATH = old
+
+
 def main():
     try:
         test_session_table()
@@ -2880,6 +3083,9 @@ def main():
         test_prefer_newer_state_and_cancel_workflow()
         test_http_error_names_the_endpoint()
         test_invalid_cached_token_is_replaced()
+        test_unexecuted_shape_is_not_an_empty_book()
+        test_transient_retry_does_not_save_or_leave_the_slot()
+        test_saved_token_keeps_a_stamp()
     finally:
         bot._now_kst = _ORIG_NOW
         bot._orders_blocked = _ORIG_BLOCKED

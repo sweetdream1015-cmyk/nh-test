@@ -198,13 +198,14 @@ def main():
     now_kst = datetime.now(bot.KST)
     token = bot._load_token() or bot._quiet_issue(key, secret)
     if not token:
-        print("ERROR http")
+        print(bot._last_http or "ERROR http")
         return 1
     gb._token = token
     gb._secrets.append(token)
     status, _headers, payload = gb._post_bearer(gb.ACCTINFO_URL, gb._json_body({}), {})
     if status != 200:
-        print("ERROR http")
+        bot._note_http("acctinfo", status, payload)
+        print(bot._last_http or "ERROR http")
         return 1
     account = gb._select_account(payload)
     if not account:
@@ -212,7 +213,7 @@ def main():
         return 1
     rows = _open_rows(account, now_kst)
     if rows is None:
-        print("ERROR http")
+        print(bot._last_http or "ERROR http")
         return 1
     report(rows)
     return 0
