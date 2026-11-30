@@ -636,37 +636,27 @@ def _load_token_file(path, fresh=True):
     return token
 
 
-def _token_on_disk(path):
-    """True when a token file exists, even if it is inside the expiry buffer."""
-    return bool(_load_token_file(path, fresh=False))
-
-
 def _load_token():
-    """Reuse a saved token, including one that is near expiry.
-
-    Minting a new token revokes the one the ladder is using. An expired
-    file is still returned so the broker can reject it in the log. A
-    refresh is not requested while that file is present.
-    """
-    ladder = _load_token_file(bot._TOKEN_PATH, fresh=False)
+    """Reuse an unexpired ladder token, else the tqqq file. Do not mint here."""
+    ladder = _load_token_file(bot._TOKEN_PATH)
     if ladder:
         return ladder
-    return _load_token_file(_token_path(), fresh=False)
+    return _load_token_file(_token_path())
 
 
 def _issue_token(key, secret):
-    """Mint only when neither token file exists.
+    """Mint after 401 / IGW40043, or when no unexpired token is loaded.
 
-    A file that is still on disk, fresh or not, is the shared app token.
-    Replacing it invalidates the ladder job that started in the same second.
-    A different unexpired token already on disk is reused instead.
+    A different unexpired token already on disk is reused, so a ladder
+    job that refreshed during the start stagger is not revoked. The
+    rejected token's own file does not block the mint. The new token is
+    saved on both token paths. `_post_bearer` calls this once per rejection
+    and retries the request with the result.
     """
     current = gb._token if isinstance(gb._token, str) else ""
     fresh = _load_token_file(bot._TOKEN_PATH) or _load_token_file(_token_path())
     if fresh and fresh != current:
         return fresh
-    if _token_on_disk(bot._TOKEN_PATH) or _token_on_disk(_token_path()):
-        return ""
     saved = bot._TOKEN_PATH
     bot._TOKEN_PATH = _token_path()
     try:
@@ -677,7 +667,7 @@ def _issue_token(key, secret):
         minted = bot._load_json(_token_path())
         if isinstance(minted, dict):
             bot._save_json(saved, minted)
-    return token
+    return token or ""
 
 
 def _acctinfo():

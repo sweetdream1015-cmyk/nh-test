@@ -2732,6 +2732,69 @@ def test_invalid_cached_token_is_replaced():
         gb._token = old_token
 
 
+def test_ladder_reissues_a_rejected_saved_token():
+    """A saved token that NH rejects is replaced once and the call continues."""
+    directory = tempfile.mkdtemp()
+    path = os.path.join(directory, "token.json")
+    stale = "stale-token-value"
+    fresh = "fresh-token-value"
+    newer = "newer-token-value"
+    old_path = bot._TOKEN_PATH
+    bot._TOKEN_PATH = path
+    bot._save_token(stale, 86400)
+    calls = []
+    mode = {"reject": stale, "mint": fresh, "code": 400}
+
+    def fake_post(url, _body, headers):
+        if "oauth2/token" in url:
+            calls.append("issue")
+            return 200, {}, {"access_token": mode["mint"], "expires_in": 86400}
+        auth = headers.get("Authorization", "")
+        calls.append(auth)
+        if auth == "Bearer " + mode["reject"]:
+            return mode["code"], {}, {
+                "rsp_cd": "IGW40043",
+                "rsp_msg": "유효하지 않은 token 입니다.",
+            }
+        return 200, {}, {"rsp_cd": "00000", "rsp_msg": "ok"}
+
+    old_post = gb._post
+    old_issue = gb._issue_token
+    old_token = gb._token
+    old_key = gb._key
+    old_secret = gb._secret
+    gb._post = fake_post
+    gb._issue_token = bot._quiet_issue
+    gb._token = stale
+    gb._key = "k" * 8
+    gb._secret = "s" * 8
+    try:
+        status, _headers, payload = gb._post_bearer(gb.ACCTINFO_URL, b"{}", {})
+        assert status == 200, payload
+        assert calls == ["Bearer " + stale, "issue", "Bearer " + fresh]
+        saved = json.load(open(path, encoding="utf-8"))
+        assert saved["access_token"] == fresh
+        assert gb._token == fresh
+        calls.clear()
+        mode["reject"] = fresh
+        mode["mint"] = newer
+        mode["code"] = 401
+        gb._token = fresh
+        status, _headers, payload = gb._post_bearer(gb.ACCTINFO_URL, b"{}", {})
+        assert status == 200, payload
+        assert calls == ["Bearer " + fresh, "issue", "Bearer " + newer]
+        assert calls.count("issue") == 1
+        saved = json.load(open(path, encoding="utf-8"))
+        assert saved["access_token"] == newer
+    finally:
+        bot._TOKEN_PATH = old_path
+        gb._post = old_post
+        gb._issue_token = old_issue
+        gb._token = old_token
+        gb._key = old_key
+        gb._secret = old_secret
+
+
 def _scan_blocked(day, windows):
     """Every minute of `day` matches the KST windows, end exclusive."""
     for minute in range(24 * 60):
@@ -3083,6 +3146,7 @@ def main():
         test_prefer_newer_state_and_cancel_workflow()
         test_http_error_names_the_endpoint()
         test_invalid_cached_token_is_replaced()
+        test_ladder_reissues_a_rejected_saved_token()
         test_unexecuted_shape_is_not_an_empty_book()
         test_transient_retry_does_not_save_or_leave_the_slot()
         test_saved_token_keeps_a_stamp()
