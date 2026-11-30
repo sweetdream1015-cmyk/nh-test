@@ -58,6 +58,13 @@ jobs:
           restore-keys: |
             nhplug-token-
 
+      # Comment runs cannot save the cache. Reuse the newer token file.
+      - name: Restore saved access token
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NHPLUG_TOKEN_PATH: .nhplug-token/token.json
+        run: python3 restore_token.py
+
       - name: Restore tqqq token
         uses: actions/cache@v4
         with:
@@ -95,7 +102,11 @@ jobs:
         # A tqqq-reset comment uses the scheduled reset path, including
         # the time guards and the order-type rules. The comment body is
         # only the TQQQ_COMMENT env value, not shell text.
+        # Start half a minute after a ladder job that was queued in the
+        # same second, so this job reuses the shared token instead of
+        # minting one and revoking the ladder's.
         run: |
+          sleep 30
           if [ "$GITHUB_EVENT_NAME" = "issue_comment" ]; then
             GITHUB_EVENT_NAME=schedule python3 tqqq_bot.py
           else
@@ -109,5 +120,15 @@ jobs:
           name: tqqq-state
           path: .tqqq-state/state.json
           retention-days: 30
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+      - name: Upload access token
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nhplug-token
+          path: .nhplug-token/token.json
+          retention-days: 1
           include-hidden-files: true
           if-no-files-found: ignore

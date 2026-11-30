@@ -28,6 +28,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 _PATH = os.environ.get("LADDER_STATE_PATH", ".ladder-state/state.json")
 _NAME = "ladder-state"
+_ARTIFACT_FILE = "state.json"
 _WORKFLOWS = (
     "ladder-intraday.yml",
     "ladder-reset.yml",
@@ -277,7 +278,7 @@ def _state_from_zip(blob):
             names = [
                 name
                 for name in archive.namelist()
-                if name.endswith("state.json") and not name.endswith("/")
+                if name.endswith(_ARTIFACT_FILE) and not name.endswith("/")
             ]
             if not names:
                 return None

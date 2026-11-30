@@ -13,6 +13,7 @@ import ladder_bot as bot
 import ladder_dryrun as ladders
 import restore_ladder_state as restore
 import restore_tqqq_state as restore_tqqq
+import restore_token
 import tqqq_bot as tqqq
 
 _NOW = datetime(2026, 11, 25, 10, 11, tzinfo=bot.KST)
@@ -775,6 +776,10 @@ def test_workflows_and_restore_do_not_touch_ladder():
     assert "LADDER_MODE" not in tqqq_yml
     assert "LADDER_STATE_PATH" not in tqqq_yml
     assert "actions/cache/restore@v4" in tqqq_yml
+    assert "sleep 30" in tqqq_yml
+    assert "restore_token.py" in tqqq_yml
+    assert "name: nhplug-token" in tqqq_yml
+    assert "ladder-bot" not in tqqq_yml
     assert "path: .tqqq-state" in tqqq_yml
     assert "name: tqqq-state" in tqqq_yml
     assert "TQQQ_STATE_PATH: .tqqq-state/state.json" in tqqq_yml
@@ -912,6 +917,139 @@ def test_tltw_partial_priority_and_other_orders():
     assert again["exceptions"]["tltw-buy-100-18"]["filled_qty"] == 0
 
 
+def test_tqqq_reuses_token_and_prints_the_http_reason():
+    """Do not mint over a token file. A broker failure prints the real line."""
+    directory = tempfile.mkdtemp()
+    path = os.path.join(directory, "token.json")
+    secret = "ladder-token-value"
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(
+            {"access_token": secret, "expires_at": 10, "saved_at": 5, "seq": 1},
+            handle,
+        )
+    old_path = bot._TOKEN_PATH
+    old_issue = bot._quiet_issue
+    old_sleep = bot._sleep
+    bot._TOKEN_PATH = path
+    bot._quiet_issue = lambda *_args: (_ for _ in ()).throw(AssertionError("mint"))
+    bot._sleep = lambda delay: sleeps.append(delay)
+    sleeps = []
+    os.environ["TQQQ_TOKEN_PATH"] = os.path.join(directory, "missing.json")
+    try:
+        assert tqqq._load_token() == secret
+        assert tqqq._issue_token("k" * 8, "s" * 8) == ""
+        saved_name = restore._NAME
+        saved_file = restore._ARTIFACT_FILE
+        token_env = os.environ.get("NHPLUG_TOKEN_PATH")
+        github = os.environ.pop("GITHUB_TOKEN", None)
+        repo = os.environ.pop("GITHUB_REPOSITORY", None)
+        os.environ["NHPLUG_TOKEN_PATH"] = path
+        try:
+            code, out = _capture(restore_token.main)
+        finally:
+            if github is not None:
+                os.environ["GITHUB_TOKEN"] = github
+            if repo is not None:
+                os.environ["GITHUB_REPOSITORY"] = repo
+            if token_env is None:
+                os.environ.pop("NHPLUG_TOKEN_PATH", None)
+            else:
+                os.environ["NHPLUG_TOKEN_PATH"] = token_env
+        assert code == 0
+        assert "OK cache" in out
+        assert secret not in out
+        assert restore._NAME == saved_name
+        assert restore._ARTIFACT_FILE == saved_file
+
+        shared = os.path.join(directory, "shared.json")
+        own = os.path.join(directory, "own.json")
+        bot._TOKEN_PATH = shared
+        os.environ["TQQQ_TOKEN_PATH"] = own
+
+        def mint(_key, _secret):
+            bot._save_token("minted-token-value", 86400)
+            return "minted-token-value"
+
+        bot._quiet_issue = mint
+        assert tqqq._issue_token("k" * 8, "s" * 8) == "minted-token-value"
+        copied = json.load(open(shared, encoding="utf-8"))
+        assert copied.get("access_token") == "minted-token-value"
+        assert isinstance(copied.get("saved_at"), int)
+
+        os.environ["NHPLUG_ACCOUNT_SUFFIX"] = "201-12"
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        os.environ["TQQQ_LIVE"] = "on"
+        bot._last_http = ""
+        bot._last_transient = False
+        saved = {"n": 0}
+        old_save = tqqq._save_state
+        tqqq._save_state = lambda _state: saved.__setitem__("n", saved["n"] + 1)
+
+        def acctinfo():
+            return 500, {
+                "rsp_cd": "E500",
+                "rsp_msg": "down",
+                "access_token": secret,
+            }
+
+        def inquiry(_account, _kind):
+            raise AssertionError("inquiry")
+
+        code, out = _capture(
+            lambda: tqqq.execute(
+                lambda: _NOW,
+                acctinfo,
+                inquiry,
+                lambda _account: (lambda _price, _qty: True),
+                sleep=lambda _seconds: None,
+                gap=0,
+            )
+        )
+        assert code == 1, out
+        assert "status 500" in out
+        assert "rsp_cd E500" in out
+        assert "rsp_msg down" in out
+        assert "keys rsp_cd,rsp_msg" in out
+        assert "access_token" not in out
+        assert secret not in out
+        assert sleeps == [15, 45, 90]
+        assert saved["n"] == 0
+        assert "OK live" not in out
+
+        sleeps.clear()
+        bot._last_http = ""
+
+        def bad_book(_account, _kind):
+            bot._last_http = (
+                "ERROR http /gbstock/inquiry/v1/unexecuted date 20261125 "
+                "status 200 rsp_cd IGW9 rsp_msg missing block keys rsp_cd,rsp_msg"
+            )
+            bot._last_transient = False
+            return None
+
+        code, out = _capture(
+            lambda: tqqq.execute(
+                lambda: _NOW,
+                lambda: (200, _payload(_row("01", _SECOND))),
+                bad_book,
+                lambda _account: (lambda _price, _qty: True),
+                sleep=lambda _seconds: None,
+                gap=0,
+            )
+        )
+        assert code == 1, out
+        assert sleeps == []
+        assert "status 200" in out
+        assert "rsp_cd IGW9" in out
+        assert saved["n"] == 0
+        assert secret not in out
+        tqqq._save_state = old_save
+    finally:
+        bot._TOKEN_PATH = old_path
+        bot._quiet_issue = old_issue
+        bot._sleep = old_sleep
+
+
 def test_main_stops_before_broker():
     def boom(_key, _secret):
         raise AssertionError("token")
@@ -979,6 +1117,7 @@ def main():
         test_inquiry_matches_isin_and_ladder_is_untouched()
         test_tltw_partial_priority_and_other_orders()
         test_workflows_and_restore_do_not_touch_ladder()
+        test_tqqq_reuses_token_and_prints_the_http_reason()
         test_main_stops_before_broker()
         print("OK tqqq")
     finally:

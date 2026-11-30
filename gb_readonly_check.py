@@ -118,6 +118,27 @@ def _redact(text):
     return " ".join(cleaned.split())[:80]
 
 
+def _key_names(payload):
+    """Top-level key names only. Secret-shaped names and every value are omitted."""
+    if not isinstance(payload, dict):
+        return "none"
+    hidden = ("token", "secret", "appkey", "password", "authorization")
+    names = []
+    for key in payload:
+        if not isinstance(key, str) or not key or len(key) > 40:
+            continue
+        if not all(ch.isalnum() or ch == "_" for ch in key):
+            continue
+        lowered = key.lower()
+        if any(word in lowered for word in hidden):
+            continue
+        names.append(key)
+    names = sorted(set(names))
+    if not names:
+        return "none"
+    return ",".join(names[:12])
+
+
 def _rsp(payload):
     if not isinstance(payload, dict):
         return "", ""
@@ -303,6 +324,82 @@ def _list_rows(payload, block_name):
     return None, "badtype"
 
 
+# Order/fill rows. The 2026-11-19 gbstock spec still names these on
+# Output_0. Output_0 may be one object, and a later Output_N may be the
+# list (the same envelope as balance). A row is an order only when it
+# carries one of these spec fields.
+_ORDER_FIELDS = ("iem_cd", "orr_no", "ny_cns_orr_qty", "orr_qty", "oss_sby_dit_cd")
+
+
+def _order_like(row):
+    return isinstance(row, dict) and any(name in row for name in _ORDER_FIELDS)
+
+
+def _output_blocks(payload):
+    """(index, value) for Output_N keys, lowest N first."""
+    found = []
+    if not isinstance(payload, dict):
+        return found
+    for key, value in payload.items():
+        if not isinstance(key, str) or not key.startswith("Output_"):
+            continue
+        index = key[7:]
+        if not index.isdigit():
+            continue
+        found.append((int(index), value))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def _order_rows(payload, block_name):
+    """Order/fill rows from an unexecuted response.
+
+    Returns (rows, state). state is "ok", "absent", or "badtype".
+    A list of order rows is ok, including fractional quantities. An
+    empty Output_N list is an empty page. A block that is present but
+    not an order list is badtype, so the caller must not treat it as
+    no open orders. A missing block is absent; the caller decides from
+    rsp_msg whether that is an empty page or a failure.
+    """
+    if not isinstance(payload, dict):
+        return None, "missing"
+    blocks = _output_blocks(payload)
+    if not blocks:
+        if block_name in payload:
+            return None, "badtype"
+        return [], "absent"
+    rows = []
+    saw_list = False
+    saw_unknown = False
+    saw_aggregate = False
+    for _index, value in blocks:
+        if isinstance(value, list):
+            saw_list = True
+            good = [item for item in value if _order_like(item)]
+            if good:
+                rows.extend(good)
+            elif value:
+                saw_unknown = True
+            continue
+        if _order_like(value):
+            rows.append(value)
+            continue
+        if isinstance(value, dict) and value:
+            saw_aggregate = True
+            continue
+        if value is not None:
+            saw_unknown = True
+    if rows:
+        return rows, "ok"
+    if saw_unknown:
+        return None, "badtype"
+    if saw_list:
+        return [], "ok"
+    if saw_aggregate:
+        return None, "badtype"
+    return [], "absent"
+
+
 def _needs_next(flag, cts, rsp_cd, prev_cts):
     if not cts or (prev_cts is not None and cts == prev_cts):
         return False
@@ -330,9 +427,14 @@ def _paged(name, url, input0, block_name):
             return None
         rsp_cd, rsp_msg = _emit(name, status, payload)
         if status != 200:
+            print(f"{name} keys {_key_names(payload)}")
             return None
-        page, state = _list_rows(payload, block_name)
+        if url == UNEXECUTED_URL:
+            page, state = _order_rows(payload, block_name)
+        else:
+            page, state = _list_rows(payload, block_name)
         if state == "badtype" or page is None:
+            print(f"{name} keys {_key_names(payload)}")
             return None
         new_cts = headers.get("cts", "").strip()
         new_flag = headers.get("cts_flag", "").strip()
@@ -347,6 +449,7 @@ def _paged(name, url, input0, block_name):
             if rsp_cd in _CONTINUE and not new_cts and new_flag.upper() != "N":
                 return None
             if state == "absent" and not rows and not _empty_ok(rsp_msg):
+                print(f"{name} keys {_key_names(payload)}")
                 return None
             return rows
         prev_cts = new_cts

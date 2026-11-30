@@ -526,22 +526,39 @@ def execute(now_fn, acctinfo, inquiry, place_for, sleep=None, gap=bot._FOLLOWUP_
             print(reason or wall_reason or "skip: session closed")
             return 0, False
         print("order type %s" % (kind,))
-        fetched = acctinfo()
-        if not isinstance(fetched, tuple) or len(fetched) != 2:
-            print("ERROR http")
+
+        def prepare():
+            fetched = acctinfo()
+            if not isinstance(fetched, tuple) or len(fetched) != 2:
+                bot._note_fail("acctinfo", None, {})
+                return ("retry", None)
+            status, payload = fetched
+            if status != 200 or not isinstance(payload, dict):
+                bot._note_fail(
+                    "acctinfo",
+                    status if isinstance(status, int) else None,
+                    payload if isinstance(payload, dict) else {},
+                )
+                return ("retry", None)
+            account = resolve_account(payload)
+            if not account:
+                bot._last_transient = False
+                return ("stop", "account")
+            opens = inquiry(account, "open")
+            fills = inquiry(account, "fill")
+            if opens is None or fills is None:
+                if not bot._last_http:
+                    bot._note_fail("unexecuted", None, {}, transient=False)
+                return ("retry", None)
+            return ("ok", (account, opens, fills))
+
+        kind_try, prepared = bot._retry_transient(prepare, now_fn, "reset")
+        if kind_try != "ok":
+            if prepared == "account":
+                return 1, False
+            print(bot._last_http or "ERROR http")
             return 1, False
-        status, payload = fetched
-        if status != 200 or not isinstance(payload, dict):
-            print("ERROR http")
-            return 1, False
-        account = resolve_account(payload)
-        if not account:
-            return 1, False
-        opens = inquiry(account, "open")
-        fills = inquiry(account, "fill")
-        if opens is None or fills is None:
-            print("ERROR http")
-            return 1, False
+        account, opens, fills = prepared
         state = _load_state()
         live = _live_now(event, now)
         code, follow, state = _trade(
@@ -604,7 +621,7 @@ def _broker_place(account, price, qty):
     return None
 
 
-def _load_token_file(path):
+def _load_token_file(path, fresh=True):
     data = bot._load_json(path)
     if not isinstance(data, dict):
         return ""
@@ -612,26 +629,55 @@ def _load_token_file(path):
     expires = data.get("expires_at")
     if not isinstance(token, str) or not token.strip():
         return ""
-    if not isinstance(expires, (int, float)) or expires <= time.time() + 60:
+    if not isinstance(expires, (int, float)):
+        return ""
+    if fresh and expires <= time.time() + 60:
         return ""
     return token
 
 
+def _token_on_disk(path):
+    """True when a token file exists, even if it is inside the expiry buffer."""
+    return bool(_load_token_file(path, fresh=False))
+
+
 def _load_token():
-    """Reuse a valid token. Do not write the ladder token file."""
-    ladder = _load_token_file(bot._TOKEN_PATH)
+    """Reuse a saved token, including one that is near expiry.
+
+    Minting a new token revokes the one the ladder is using. An expired
+    file is still returned so the broker can reject it in the log. A
+    refresh is not requested while that file is present.
+    """
+    ladder = _load_token_file(bot._TOKEN_PATH, fresh=False)
     if ladder:
         return ladder
-    return _load_token_file(_token_path())
+    return _load_token_file(_token_path(), fresh=False)
 
 
 def _issue_token(key, secret):
+    """Mint only when neither token file exists.
+
+    A file that is still on disk, fresh or not, is the shared app token.
+    Replacing it invalidates the ladder job that started in the same second.
+    A different unexpired token already on disk is reused instead.
+    """
+    current = gb._token if isinstance(gb._token, str) else ""
+    fresh = _load_token_file(bot._TOKEN_PATH) or _load_token_file(_token_path())
+    if fresh and fresh != current:
+        return fresh
+    if _token_on_disk(bot._TOKEN_PATH) or _token_on_disk(_token_path()):
+        return ""
     saved = bot._TOKEN_PATH
     bot._TOKEN_PATH = _token_path()
     try:
-        return bot._quiet_issue(key, secret)
+        token = bot._quiet_issue(key, secret)
     finally:
         bot._TOKEN_PATH = saved
+    if token:
+        minted = bot._load_json(_token_path())
+        if isinstance(minted, dict):
+            bot._save_json(saved, minted)
+    return token
 
 
 def _acctinfo():
@@ -684,6 +730,8 @@ def main():
     gb._emit = lambda name, status, payload: gb._rsp(payload)
     token = _load_token() or _issue_token(key, secret)
     if not token:
+        if not bot._last_http:
+            bot._note_fail("token", None, {})
         print(bot._last_http or "ERROR http")
         return 1
     gb._token = token
