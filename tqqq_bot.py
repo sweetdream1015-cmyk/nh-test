@@ -385,13 +385,51 @@ def _live_now(event, now):
     )
 
 
+def _order_log(ticker, price, qty, result):
+    """One buy decision. Price and quantity only."""
+    line = "ORDER %s BUY %s qty %s %s" % (ticker, price, qty, result)
+    if result == "failed":
+        info = bot._last_reject if isinstance(bot._last_reject, dict) else {}
+        line += " rsp_cd %s" % (info.get("rsp_cd") or "none",)
+    print(line)
+
+
+def _open_bits(opens, ticker):
+    bits = []
+    for order in opens or []:
+        if not isinstance(order, dict) or order.get("ticker") != ticker:
+            continue
+        if order.get("side") != "buy":
+            continue
+        price = order.get("price")
+        qty = order.get("qty")
+        try:
+            sort_price = float(price)
+        except (TypeError, ValueError):
+            continue
+        bits.append((sort_price, qty, price))
+    bits.sort()
+    if not bits:
+        return "none"
+    return " ".join(
+        "BUY %s@%s" % (bot._px_any(qty), bot._px_any(price)) for _sort, qty, price in bits
+    )
+
+
+def _log_open_book(opens):
+    print("OPEN TQQQ %s" % (_open_bits(opens, _TICKER),))
+    print("OPEN TLTW %s" % (_open_bits(opens, _TLTW_TICKER),))
+
+
 def _emit_kind(ticker, kind, price, qty):
     if kind == "filled":
         print("%s filled %s" % (ticker, price))
     elif kind == "open":
         print("%s skip open %s qty %s" % (ticker, price, qty))
+        _order_log(ticker, price, qty, "skipped")
     elif kind == "resting":
         print("%s resting %s qty %s" % (ticker, price, qty))
+        _order_log(ticker, price, qty, "skipped")
 
 
 def _due(state, opens, slot, today):
@@ -427,33 +465,49 @@ def _trade(now, opens, fills, state, place, live, slot):
     today = now.strftime("%Y%m%d")
     _note_fills(state, list(fills or []) + list(opens or []))
     due = _due(state, opens, slot, today)
+
+    def _finish(code, follow):
+        _log_open_book(opens)
+        return code, follow, state
+
     if not live:
         for item in due:
             print(_plan_line(item))
+            _order_log(item["ticker"], item["price"], item["qty"], "skipped")
         print("OK dry")
-        return 0, False, state
+        return _finish(0, False)
     sending = due[:_MAX_NEW]
     deferred = due[_MAX_NEW:]
     for item in sending:
         print(_plan_line(item))
     for item in deferred:
         print("%s defer buy %s qty %s" % (item["ticker"], item["price"], item["qty"]))
+        _order_log(item["ticker"], item["price"], item["qty"], "skipped")
     for item in sending:
         if bot._orders_blocked(now) or bot._orders_blocked(bot._now_kst()):
             print("skip: time guard")
-            return 0, False, state
+            for rest in sending[sending.index(item) :]:
+                _order_log(rest["ticker"], rest["price"], rest["qty"], "skipped")
+            return _finish(0, False)
         result = place(item["price"], item["qty"])
         if result == "max_orders":
+            _order_log(item["ticker"], item["price"], item["qty"], "failed")
+            for rest in sending[sending.index(item) + 1 :]:
+                _order_log(rest["ticker"], rest["price"], rest["qty"], "skipped")
             print("ERROR max_orders")
             print("FOLLOWUP reset")
-            return 1, True, state
+            return _finish(1, True)
         if result is not True:
+            _order_log(item["ticker"], item["price"], item["qty"], "failed")
+            for rest in sending[sending.index(item) + 1 :]:
+                _order_log(rest["ticker"], rest["price"], rest["qty"], "skipped")
             if not bot._log_reject():
                 print("ERROR reject")
             else:
                 print("ERROR reject")
-            return 1, False, state
+            return _finish(1, False)
         _mark_resting(state, item, slot, today)
+        _order_log(item["ticker"], item["price"], item["qty"], "placed")
         print("%s placed buy %s qty %s" % (item["ticker"], item["price"], item["qty"]))
     if deferred:
         tqqq_n = sum(1 for item in deferred if item["ticker"] == _TICKER)
@@ -461,12 +515,12 @@ def _trade(now, opens, fills, state, place, live, slot):
             print("DEFERRED TQQQ %s" % (tqqq_n,))
         print("FOLLOWUP reset")
         print("OK live")
-        return 0, True, state
+        return _finish(0, True)
     if sending:
         print("OK live")
     else:
         print("OK dry")
-    return 0, False, state
+    return _finish(0, False)
 
 
 def _loop(once, sleep, now_fn, gap):

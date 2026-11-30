@@ -1133,6 +1133,49 @@ def test_rejected_token_is_minted_once_and_saved():
         ) = old
 
 
+def test_tqqq_logs_each_order_and_the_open_book():
+    state = tqqq._fresh()
+    opens = [{"ticker": "TQQQ", "side": "buy", "price": 43.0, "qty": 10}]
+    _code, out = _capture(
+        lambda: tqqq._trade(_NOW, opens, [], state, lambda _price, _qty: True, False, "09")
+    )
+    assert "ORDER TQQQ BUY 43.00 qty 10 skipped" in out
+    assert "ORDER TQQQ BUY 22.26 qty 10 skipped" in out
+    assert "ORDER TLTW BUY 18.00 qty 100 skipped" in out
+    assert "OPEN TQQQ BUY 10@43" in out
+    assert "OPEN TLTW none" in out
+    assert "43.0" not in "\n".join(line for line in out.splitlines() if line.startswith("OPEN "))
+
+    bot._last_reject = {
+        "rsp_cd": "E100",
+        "rsp_msg": "token secret-value",
+        "ticker": "TQQQ",
+        "side": "buy",
+        "price": 43,
+        "http": 400,
+    }
+
+    def place(price, _qty):
+        if price == "43.00":
+            return None
+        return True
+
+    _code, out = _capture(
+        lambda: tqqq._trade(_NOW, [], [], tqqq._fresh(), place, True, "09")
+    )
+    assert "ORDER TQQQ BUY 43.00 qty 10 failed rsp_cd E100" in out
+    assert "ORDER TQQQ BUY 41.54 qty 10 skipped" in out
+    logged = [
+        line
+        for line in out.splitlines()
+        if line.startswith("ORDER ") or line.startswith("OPEN ")
+    ]
+    assert logged
+    assert all("secret-value" not in line for line in logged)
+    assert "OPEN TQQQ none" in out
+    bot._last_reject = None
+
+
 def test_main_stops_before_broker():
     def boom(_key, _secret):
         raise AssertionError("token")
@@ -1202,6 +1245,7 @@ def main():
         test_workflows_and_restore_do_not_touch_ladder()
         test_tqqq_reuses_token_and_prints_the_http_reason()
         test_rejected_token_is_minted_once_and_saved()
+        test_tqqq_logs_each_order_and_the_open_book()
         test_main_stops_before_broker()
         print("OK tqqq")
     finally:
