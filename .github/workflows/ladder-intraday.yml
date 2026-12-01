@@ -3,27 +3,34 @@ name: ladder-intraday
 on:
   workflow_dispatch:
   schedule:
-    # Weekday polls, every 5 minutes UTC. The two ranges do not overlap.
-    # GitHub cron is UTC, so each range covers both US standard time and
-    # daylight time. The order guard is 18:00-19:10 ET and 02:00-03:10 ET
-    # and skips the runs that land inside it.
-    # 09:00-16:59 KST = 00:00-07:59 UTC. Daylight time: the evening guard
-    # is 15:00-16:10 KST, so 16:10-16:59 is the KST day session (63).
-    # Standard time: 16:00-16:59 is inside 16:00-17:10 KST and exits.
-    # Standard time stays on US after-hours (62) until 10:00 KST, then 63.
-    # Daylight time is 63 from 09:10, after the 09:00 KST cancel-all.
-    - cron: "*/5 0-7 * * 1-5"
-    # US session 17:00-08:59 KST = 08:00-23:59 UTC. Daylight time: the
-    # morning guard is 07:00-08:10 KST, so 08:10-08:59 is still US
-    # after-hours and is polled. Standard time: 08:00-08:59 is inside
-    # 08:00-09:10 KST and exits. Friday 15:00-23:59 UTC is Saturday
-    # 00:00-08:59 KST, still Friday in New York.
-    - cron: "*/5 8-23 * * 1-5"
-    # Standard time: Friday after-hours runs until 10:00 KST Saturday
-    # (20:00 EST). 09:10-09:55 KST is 00:10-00:55 UTC Saturday. 09:00-09:10
-    # is inside the morning guard. Daylight time has already ended at
-    # 09:00 KST, so those runs hit the time guard and exit.
-    - cron: "*/5 0 * * 6"
+    # Weekday polls at :07 and :37 UTC, about every 30 minutes, and only
+    # in hours where intraday can trade. GitHub cron is UTC, so one
+    # schedule covers both US standard time and daylight time. A tick
+    # that falls in the other season's guard logs "skip: time guard"
+    # and exits. The guards are 18:00-19:10 ET and 02:00-03:10 ET.
+    #
+    # From _window_open / _session / _orders_blocked: the KST day session
+    # is 09:10-16:59 weekdays. US premarket, regular, and after-hours are
+    # 04:00-20:00 ET. In winter (KST = ET+14) that US window is 18:00 KST
+    # through 10:00 KST the next morning, with the day session taking
+    # over at 10:00 KST. In summer (KST = ET+13) it is 17:00 KST through
+    # 09:00 KST the next morning. Monday before 09:10 KST is closed.
+    # Saturday KST stays open only through Friday's 20:00 ET close.
+    #
+    # :37 every UTC hour, weekdays. 00:37 UTC is 09:37 KST, inside the
+    # day session. 23:37 UTC is 08:37 KST, the summer after-hours tail
+    # after the 08:10 KST guard (Friday evening in New York).
+    - cron: "37 * * * 1-5"
+    # :07 on the same weekdays, skipping three minutes that are closed
+    # in both seasons: 00:07 UTC (09:07 KST, before 09:10), 07:07 UTC
+    # (16:07 KST, inside both afternoon guards), and 23:07 UTC (08:07
+    # KST, inside both morning guards).
+    - cron: "7 1-6,8-22 * * 1-5"
+    # Winter only: Friday after-hours runs until 10:00 KST Saturday
+    # (20:00 EST). 09:37 KST Saturday is 00:37 UTC Saturday. Daylight
+    # time has already ended at 09:00 KST, so that run hits the time
+    # guard and exits.
+    - cron: "37 0 * * 6"
   push:
     # Feature-branch pushes must not place orders. main still does.
     branches:

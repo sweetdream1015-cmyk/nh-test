@@ -2168,19 +2168,33 @@ def test_workflows():
         os.path.join(root, ".github/workflows/seed-state.yml"), encoding="utf-8"
     ).read()
     assert "workflow_dispatch:" in reset
-    assert '- cron: "10 0 * * 1-5"' in reset
-    assert '- cron: "10 8 * * 1-5"' in reset
-    assert '- cron: "12 0 * * 1-5"' in reset
-    assert '- cron: "16 8 * * 1-5"' in reset
-    assert reset.count('- cron: "11 1 * * 1-5"') == 1
-    assert reset.count('- cron: "11 9 * * 1-5"') == 1
+    assert reset.count("- cron:") == 2
+    assert '- cron: "11 1 * * 1-5"' in reset
+    assert '- cron: "11 9 * * 1-5"' in reset
+    for gone in (
+        "10 0 * * 1-5",
+        "10 8 * * 1-5",
+        "12 0 * * 1-5",
+        "14 0 * * 1-5",
+        "16 0 * * 1-5",
+        "12 8 * * 1-5",
+        "14 8 * * 1-5",
+        "16 8 * * 1-5",
+        "0 9 * * 1-5",
+        "2 9 * * 1-5",
+        "4 9 * * 1-5",
+        "0 1 * * 1-5",
+        "2 1 * * 1-5",
+        "4 1 * * 1-5",
+    ):
+        assert gone not in reset, gone
     assert "cancel-in-progress: false" in reset
     assert "RESET_SOURCE:" in reset
     assert "workflow_dispatch:" in intra
-    assert '- cron: "*/5 0-7 * * 1-5"' in intra
-    assert '- cron: "*/5 8-23 * * 1-5"' in intra
-    assert '- cron: "*/5 0 * * 6"' in intra
-    assert '- cron: "*/5 * * * 1-5"' not in intra
+    assert '- cron: "37 * * * 1-5"' in intra
+    assert '- cron: "7 1-6,8-22 * * 1-5"' in intra
+    assert '- cron: "37 0 * * 6"' in intra
+    assert "*/5" not in intra
     assert "RESET_SOURCE:" in intra
     assert "'ladder-bot'" in reset
     assert "ladder-skip-" in reset
