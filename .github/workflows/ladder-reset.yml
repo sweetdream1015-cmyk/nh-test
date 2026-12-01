@@ -3,41 +3,16 @@ name: ladder-reset
 on:
   workflow_dispatch:
   schedule:
-    # 09:10 KST = 00:10 UTC, and 17:10 KST = 08:10 UTC, weekdays Mon-Fri.
-    - cron: "10 0 * * 1-5"
-    - cron: "10 8 * * 1-5"
-    # Later whole-ticker batches, 2 minutes apart:
-    # 09:12, 09:14, 09:16 KST and 17:12, 17:14, 17:16 KST.
-    # The 09:10 and 17:10 crons above are unchanged.
-    # Scheduled workflows run from the default branch.
-    - cron: "12 0 * * 1-5"
-    - cron: "14 0 * * 1-5"
-    - cron: "16 0 * * 1-5"
-    - cron: "12 8 * * 1-5"
-    - cron: "14 8 * * 1-5"
-    - cron: "16 8 * * 1-5"
-    # US standard time: 17:10 KST is 03:10 ET, before premarket at 04:00 ET
-    # (18:00 KST). These runs place that reset once premarket is open.
-    # 18:00, 18:02, 18:04 KST = 09:00, 09:02, 09:04 UTC.
-    # During daylight time the 17:10 reset already finished, so these skip.
+    # One morning and one evening backup, weekdays. Same clock as the
+    # issue #18 `reset` comment, so a missed comment still runs this
+    # reset. 10:11 KST = 01:11 UTC (day session). 18:11 KST = 09:11 UTC
+    # (US premarket). GitHub cron is often late. These use the scheduled
+    # path: time guards, reset_done, and live orders when LIVE_TRADING
+    # is on. A full-day NYSE holiday skips before any cancel or place.
+    # A reset comment does not take that skip.
     # Deferred tickers are retried by ladder_bot.py in this job, about 2
     # minutes apart, at most 3 extra passes, and not across the time
-    # guard. These crons stay as a backstop. The job does not start another
-    # workflow run.
-    - cron: "0 9 * * 1-5"
-    - cron: "2 9 * * 1-5"
-    - cron: "4 9 * * 1-5"
-    # US standard time: 09:10-09:59 KST is still US after-hours. The day-session
-    # reset waits and places 63 from 10:00 KST (01:00 UTC), three batches.
-    - cron: "0 1 * * 1-5"
-    - cron: "2 1 * * 1-5"
-    - cron: "4 1 * * 1-5"
-    # Same clock as the issue #18 `reset` comment, so a missed comment
-    # still runs this reset. 10:11 KST = 01:11 UTC (day session).
-    # 18:11 KST = 09:11 UTC (US premarket). GitHub cron is often late.
-    # These use the scheduled path: time guards, reset_done, and live
-    # orders when LIVE_TRADING is on. A full-day NYSE holiday skips
-    # before any cancel or place. A reset comment does not take that skip.
+    # guard. The job does not start another workflow run.
     - cron: "11 1 * * 1-5"
     - cron: "11 9 * * 1-5"
   issue_comment:

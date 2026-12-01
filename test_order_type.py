@@ -411,12 +411,26 @@ def test_crons_kept():
     text = open(
         os.path.join(root, ".github/workflows/ladder-reset.yml"), encoding="utf-8"
     ).read()
-    assert '- cron: "10 0 * * 1-5"' in text
-    assert '- cron: "10 8 * * 1-5"' in text
-    assert '- cron: "0 9 * * 1-5"' in text
-    assert '- cron: "0 1 * * 1-5"' in text
-    assert text.count('- cron: "11 1 * * 1-5"') == 1
-    assert text.count('- cron: "11 9 * * 1-5"') == 1
+    assert text.count("- cron:") == 2
+    assert '- cron: "11 1 * * 1-5"' in text
+    assert '- cron: "11 9 * * 1-5"' in text
+    for gone in (
+        "10 0 * * 1-5",
+        "10 8 * * 1-5",
+        "12 0 * * 1-5",
+        "14 0 * * 1-5",
+        "16 0 * * 1-5",
+        "12 8 * * 1-5",
+        "14 8 * * 1-5",
+        "16 8 * * 1-5",
+        "0 9 * * 1-5",
+        "2 9 * * 1-5",
+        "4 9 * * 1-5",
+        "0 1 * * 1-5",
+        "2 1 * * 1-5",
+        "4 1 * * 1-5",
+    ):
+        assert gone not in text, gone
     assert "cancel-in-progress: false" in text
     assert "RESET_SOURCE:" in text
     assert "NHPLUG_ACCOUNT_SUFFIX" not in text
@@ -1072,12 +1086,16 @@ def _workflow_crons(name):
 
 def test_day_session_crons():
     crons = _workflow_crons("ladder-intraday.yml")
-    assert "*/5 0-7 * * 1-5" in crons
-    assert "*/5 8-23 * * 1-5" in crons
-    assert "*/5 0 * * 6" in crons
-    assert "*/5 * * * 1-5" not in crons
+    assert crons == [
+        "37 * * * 1-5",
+        "7 1-6,8-22 * * 1-5",
+        "37 0 * * 6",
+    ]
+    assert all("*/5" not in expr for expr in crons)
     # Monday/Wednesday/Friday in daylight time and in standard time,
     # plus Saturday (Friday's US session) and Sunday.
+    # :07 and :37 are the poll. Every other minute stays off, including
+    # :00 and :30. A tradable poll is scheduled once.
     days = (
         datetime(2026, 10, 26, tzinfo=timezone.utc),
         datetime(2026, 10, 28, tzinfo=timezone.utc),
@@ -1091,10 +1109,13 @@ def test_day_session_crons():
     )
     for day in days:
         for hour in range(24):
-            for minute in range(0, 60, 5):
+            for minute in range(60):
                 moment = day.replace(hour=hour, minute=minute)
                 hits = sum(_cron_hits(expr, minute, hour, day.isoweekday()) for expr in crons)
                 assert hits <= 1, (moment.isoformat(), hits)
+                if minute not in (7, 37):
+                    assert hits == 0, (moment.isoformat(), hits)
+                    continue
                 kst = moment.astimezone(bot.KST)
                 tradable = bot._window_open(
                     "intraday", kst, moment.astimezone(bot.ET)
