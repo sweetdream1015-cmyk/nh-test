@@ -13,6 +13,8 @@ This does not cancel, modify, or replace any other order. It does not
 read or write ladder state. Live orders require TQQQ_LIVE=on and a
 clocked run (schedule or workflow_dispatch). Otherwise the run prints
 the planned prices and quantities and places nothing.
+A scheduled run on a full-day NYSE holiday prints "skip: market holiday"
+and does not place. A tqqq-reset comment does not take that skip.
 
 NHPLUG_ACCOUNT_SUFFIX must be 201-12 (digits 20112). Any other value,
 or an acctinfo list that does not contain that account, prints
@@ -562,6 +564,11 @@ def execute(now_fn, acctinfo, inquiry, place_for, sleep=None, gap=bot._FOLLOWUP_
         if bot._orders_blocked(now) or bot._orders_blocked(bot._now_kst()):
             print("skip: time guard")
             return 0, False
+        if bot._reset_slot(now) is not None and bot._scheduled_market_closed(
+            event, now, "TQQQ_COMMENT"
+        ):
+            print("skip: market holiday")
+            return 0, False
         if not _suffix_is_target():
             print("ERROR account not found")
             return 1, False
@@ -751,6 +758,12 @@ def _clock_block(now):
 def main():
     if _comment_block():
         print(_comment_block())
+        return 0
+    now = bot._now_kst()
+    if bot._reset_slot(now) is not None and bot._scheduled_market_closed(
+        os.environ.get("GITHUB_EVENT_NAME", "push"), now, "TQQQ_COMMENT"
+    ):
+        print("skip: market holiday")
         return 0
     if not _suffix_is_target():
         print("ERROR account not found")

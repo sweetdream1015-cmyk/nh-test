@@ -8,7 +8,9 @@ on:
       - test_reset_batch.py
       - test_order_type.py
       - test_adjust.py
+      - test_tqqq.py
       - ladder_bot.py
+      - tqqq_bot.py
       - seed_state.py
 
 permissions:
@@ -23,4 +25,4 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Simulate reset batches
-        run: python3 test_reset_batch.py && python3 test_order_type.py && python3 test_adjust.py
+        run: python3 test_reset_batch.py && python3 test_order_type.py && python3 test_adjust.py && python3 test_tqqq.py

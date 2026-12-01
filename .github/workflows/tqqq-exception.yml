@@ -8,7 +8,11 @@ on:
     # 18:11 KST = 09:11 UTC (US premarket, order type 61).
     # Order type follows the same US/KST session rules as ladder-reset.
     # Deferred levels are retried in this job, about 2 minutes apart,
-    # at most 3 extra passes. These two crons are the resets.
+    # at most 3 extra passes. These two crons are the resets. They are
+    # the same clock as an issue #18 `tqqq-reset` comment, so a missed
+    # comment still runs this reset. GitHub cron is often late.
+    # A full-day NYSE holiday skips before any order. A tqqq-reset
+    # comment does not take that skip.
     - cron: "11 1 * * 1-5"
     - cron: "11 9 * * 1-5"
   issue_comment:
@@ -92,6 +96,7 @@ jobs:
       - name: Run tqqq reset
         env:
           TQQQ_LIVE: ${{ vars.TQQQ_LIVE }}
+          RESET_SOURCE: ${{ github.event_name }}
           TQQQ_COMMENT: ${{ github.event_name == 'issue_comment' && github.event.comment.body || '' }}
           NHPLUG_ACCOUNT_SUFFIX: "201-12"
           NHPLUG_APP_KEY: ${{ secrets.NHPLUG_APP_KEY }}

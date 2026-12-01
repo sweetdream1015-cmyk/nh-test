@@ -35,11 +35,18 @@ comment run saves state in the ladder-state artifact, because an
 issue comment cannot write the Actions cache. Each save stores saved_at
 and seq. The next run keeps the copy with the greater stamp, so that
 artifact wins when the cache was not updated.
+A cron whose US session date is a full-day NYSE holiday logs
+"skip: market holiday" and does not cancel or place. The date is the
+America/New_York session for that clock: the ET calendar date, or the
+next ET date once the 20:00 ET after-hours close has passed. A reset
+comment is not part of that check. Early closes stay open.
 A scheduled intraday run whose slot is already open, outside the time
 guards, and not marked done places that reset itself when the ladder
 book is empty or an earlier pass of the slot already finished a ticker.
 That covers a cron GitHub never started. It does not cancel a book
 that already has ladder orders; those stay on the intraday path.
+That heal does not run for a cron on a full-day NYSE holiday. A kick
+comment still can.
 Deferred work is retried in this process about 2 minutes later, at most
 3 extra passes, and not into a blocked window or out of the slot.
 Reset keeps the standing orders until each is fully filled, and places
@@ -124,7 +131,7 @@ import os
 import sys
 import time
 import urllib.parse
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
@@ -430,6 +437,102 @@ def _reset_slot(now):
 
 def _in_reset_window(now):
     return _reset_slot(now) is not None
+
+
+# Full-day NYSE closes, as America/New_York dates. Early closes are not
+# listed and stay open: 2026-11-27, 2026-12-24, 2027-11-26, 2028-07-03,
+# and 2028-11-24. NYSE publishes this list at
+# https://www.nyse.com/trade/hours-calendars/ — extend it when 2029 is out.
+# 2028-01-01 is a Saturday and is not observed.
+_NYSE_HOLIDAYS = frozenset(
+    (
+        date(2026, 1, 1),
+        date(2026, 1, 19),
+        date(2026, 2, 16),
+        date(2026, 4, 3),
+        date(2026, 5, 25),
+        date(2026, 6, 19),
+        date(2026, 7, 3),
+        date(2026, 9, 7),
+        date(2026, 11, 26),
+        date(2026, 12, 25),
+        date(2027, 1, 1),
+        date(2027, 1, 18),
+        date(2027, 2, 15),
+        date(2027, 3, 26),
+        date(2027, 5, 31),
+        date(2027, 6, 18),
+        date(2027, 7, 5),
+        date(2027, 9, 6),
+        date(2027, 11, 25),
+        date(2027, 12, 24),
+        date(2028, 1, 17),
+        date(2028, 2, 21),
+        date(2028, 4, 14),
+        date(2028, 5, 29),
+        date(2028, 6, 19),
+        date(2028, 7, 4),
+        date(2028, 9, 4),
+        date(2028, 11, 23),
+        date(2028, 12, 25),
+    )
+)
+
+
+def _us_session_date(now):
+    """America/New_York date of the US session this clock belongs to.
+
+    After the 20:00 ET after-hours close, the next session is the next
+    ET calendar date. From midnight through that close, the session
+    date is the ET calendar date. The 10:11 KST day reset is just after
+    the close, so its session is the coming US date. The 18:11 KST
+    premarket reset is already inside that date.
+    """
+    et = _as_et(now)
+    day = et.date()
+    if _minutes(et) >= 20 * 60:
+        return day + timedelta(days=1)
+    return day
+
+
+def _nyse_holiday(now):
+    """True when this clock's US session is a full-day NYSE close."""
+    return _us_session_date(now) in _NYSE_HOLIDAYS
+
+
+def _trigger_name(event):
+    """Event name before a comment run is rewritten to schedule.
+
+    Workflows set RESET_SOURCE from github.event_name. A direct run or
+    a test leaves it unset, and the process event is used.
+    """
+    raw = os.environ.get("RESET_SOURCE", "")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(event, str) and event.strip():
+        return event.strip()
+    return ""
+
+
+def _comment_text(var):
+    raw = os.environ.get(var, "")
+    if not isinstance(raw, str):
+        return None
+    return raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _scheduled_market_closed(event, now, comment_var="RESET_COMMENT"):
+    """True when this cron must not cancel or place on an NYSE holiday.
+
+    A comment rewritten onto the schedule path, and workflow_dispatch,
+    are not crons. An empty comment variable is the cron.
+    """
+    if _trigger_name(event) != "schedule":
+        return False
+    text = _comment_text(comment_var)
+    if text is None or text:
+        return False
+    return _nyse_holiday(now)
 
 
 def _in_us_session(now):
@@ -3728,12 +3831,20 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
     if _stop_for_guard():
         return 0
     if mode == "intraday" and _should_heal(event, now_kst, opens, state):
+        # A cron that skipped the holiday must not be filled in here.
+        # A kick leaves RESET_SOURCE as issue_comment and still heals.
+        if _scheduled_market_closed(event, now_kst):
+            print("skip: market holiday")
+            return 0
         print("reset heal")
         mode = "reset"
     if mode == "reset":
         blocked = _reset_comment_block(now_kst)
         if blocked:
             print(blocked)
+            return 0
+        if _reset_slot(now_kst) is not None and _scheduled_market_closed(event, now_kst):
+            print("skip: market holiday")
             return 0
     if _clocked(event) and not _window_open(mode, now_kst, now_et):
         print("OK skip")
@@ -4417,6 +4528,11 @@ def _main_once():
         blocked = _reset_comment_block(now_kst)
         if blocked:
             print(blocked)
+            return 0, False
+        # A real cron on a full-day NYSE holiday stops here. No token,
+        # inquiry, cancel, or place. A reset comment is not this path.
+        if _reset_slot(now_kst) is not None and _scheduled_market_closed(event, now_kst):
+            print("skip: market holiday")
             return 0, False
     if _clocked(event) and mode == "reset":
         slot = _reset_slot(now_kst)

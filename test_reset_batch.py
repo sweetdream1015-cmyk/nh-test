@@ -2172,11 +2172,16 @@ def test_workflows():
     assert '- cron: "10 8 * * 1-5"' in reset
     assert '- cron: "12 0 * * 1-5"' in reset
     assert '- cron: "16 8 * * 1-5"' in reset
+    assert reset.count('- cron: "11 1 * * 1-5"') == 1
+    assert reset.count('- cron: "11 9 * * 1-5"') == 1
+    assert "cancel-in-progress: false" in reset
+    assert "RESET_SOURCE:" in reset
     assert "workflow_dispatch:" in intra
     assert '- cron: "*/5 0-7 * * 1-5"' in intra
     assert '- cron: "*/5 8-23 * * 1-5"' in intra
     assert '- cron: "*/5 0 * * 6"' in intra
     assert '- cron: "*/5 * * * 1-5"' not in intra
+    assert "RESET_SOURCE:" in intra
     assert "'ladder-bot'" in reset
     assert "ladder-skip-" in reset
     assert "startsWith(github.event.comment.body, 'reset')" in reset
