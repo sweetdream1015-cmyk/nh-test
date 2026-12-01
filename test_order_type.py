@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import zipfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from urllib.request import Request
 
 import gb_readonly_check as gb
@@ -415,6 +415,11 @@ def test_crons_kept():
     assert '- cron: "10 8 * * 1-5"' in text
     assert '- cron: "0 9 * * 1-5"' in text
     assert '- cron: "0 1 * * 1-5"' in text
+    assert text.count('- cron: "11 1 * * 1-5"') == 1
+    assert text.count('- cron: "11 9 * * 1-5"') == 1
+    assert "cancel-in-progress: false" in text
+    assert "RESET_SOURCE:" in text
+    assert "NHPLUG_ACCOUNT_SUFFIX" not in text
 
 
 def _restore_guards():
@@ -3099,6 +3104,243 @@ def test_transient_retry_does_not_save_or_leave_the_slot():
         bot._sleep = old_sleep
 
 
+def test_scheduled_reset_skips_nyse_holiday():
+    """A cron skips a full-day NYSE close. A comment and a normal weekday do not."""
+    christmas_am = _kst(2026, 12, 25, 10, 11)
+    christmas_pm = _kst(2026, 12, 25, 18, 11)
+    ordinary_am = _kst(2026, 12, 1, 10, 11)
+    ordinary_pm = _kst(2026, 12, 1, 18, 11)
+    eve_am = _kst(2026, 12, 24, 10, 11)
+    friday_am = _kst(2026, 11, 27, 10, 11)
+    thanks_am = _kst(2026, 11, 26, 10, 11)
+    july_pm = _kst(2026, 7, 3, 18, 11)
+    assert christmas_am.strftime("%A") == "Friday"
+    assert ordinary_am.strftime("%A") == "Tuesday"
+    for moment in (christmas_am, christmas_pm, thanks_am, july_pm):
+        assert bot._nyse_holiday(moment), moment.isoformat()
+        assert bot._reset_slot(moment) is not None
+        assert not bot._orders_blocked(moment)
+    for moment in (ordinary_am, ordinary_pm, eve_am, friday_am):
+        assert not bot._nyse_holiday(moment), moment.isoformat()
+    assert bot._us_session_date(christmas_am) == date(2026, 12, 25)
+    assert bot._us_session_date(christmas_pm) == date(2026, 12, 25)
+    assert bot._us_session_date(ordinary_am) == date(2026, 12, 1)
+    assert bot._us_session_date(ordinary_pm) == date(2026, 12, 1)
+    assert bot._us_session_date(eve_am) == date(2026, 12, 24)
+    close = datetime(2026, 12, 24, 20, 0, tzinfo=bot.ET)
+    before = datetime(2026, 12, 24, 19, 59, tzinfo=bot.ET)
+    assert bot._us_session_date(close) == date(2026, 12, 25)
+    assert bot._us_session_date(before) == date(2026, 12, 24)
+    assert date(2026, 12, 25) in bot._NYSE_HOLIDAYS
+    assert date(2026, 12, 1) not in bot._NYSE_HOLIDAYS
+    assert date(2026, 12, 24) not in bot._NYSE_HOLIDAYS
+    assert date(2026, 11, 27) not in bot._NYSE_HOLIDAYS
+    assert date(2027, 12, 24) in bot._NYSE_HOLIDAYS
+    assert date(2027, 12, 25) not in bot._NYSE_HOLIDAYS
+    assert date(2028, 1, 1) not in bot._NYSE_HOLIDAYS
+    assert date(2028, 7, 3) not in bot._NYSE_HOLIDAYS
+    assert date(2028, 7, 4) in bot._NYSE_HOLIDAYS
+
+    names = (
+        "LADDER_MODE",
+        "GITHUB_EVENT_NAME",
+        "LIVE_TRADING",
+        "LIVE_TICKERS",
+        "RESET_COMMENT",
+        "RESET_SOURCE",
+        "ORDER_TYPE",
+        "NHPLUG_APP_KEY",
+        "NHPLUG_APP_SECRET",
+        "MAX_QTY_MULT",
+    )
+    saved_env = {name: os.environ.get(name) for name in names}
+    old_now = bot._now_kst
+    old_token = bot._load_token
+    old_issue = bot._quiet_issue
+    old_hook = gb._issue_token
+    old_key, old_secret, old_emit = gb._key, gb._secret, gb._emit
+    called = []
+
+    def boom(*_args, **_kwargs):
+        called.append("broker")
+        raise AssertionError("broker")
+
+    def _expect_broker(moment):
+        called.clear()
+        bot._now_kst = lambda m=moment: m
+        try:
+            _code, out = _capture(bot._main_once)
+        except AssertionError as exc:
+            assert str(exc) == "broker"
+            assert called == ["broker"]
+            return
+        raise AssertionError(out)
+
+    sell = _idx("NAIL", 33)
+    buy = _idx("NAIL", 28)
+    wanted = bot._desired("NAIL", sell, buy, 1.0, [])
+    assert wanted
+    placed = []
+    cancelled = []
+
+    def _fresh():
+        state = bot._fresh_state()
+        state["tickers"]["NAIL"] = {"sell": sell, "buy": buy, "double_used": []}
+        state["exception_filled"] = True
+        state["exception_id"] = bot._EXCEPTION_ID
+        return bot._clean_state(state)
+
+    def place(ticker, item, _counter):
+        placed.append((ticker, item["side"], item["price"], item["qty"]))
+        return True
+
+    def cancel(ticker, order):
+        cancelled.append((ticker, order.get("side"), order.get("price")))
+        return True
+
+    def _actions():
+        return {
+            "place": place,
+            "cancel": cancel,
+            "exists": lambda *_args: False,
+            "confirm_clear": lambda *_args: True,
+            "exception_open": lambda: False,
+            "place_exception": lambda *_args, **_kwargs: True,
+            "save_state": lambda _data: None,
+        }
+
+    try:
+        os.environ["LADDER_MODE"] = "reset"
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["LIVE_TRADING"] = "on"
+        os.environ["LIVE_TICKERS"] = "NAIL"
+        os.environ["NHPLUG_APP_KEY"] = "test-key"
+        os.environ["NHPLUG_APP_SECRET"] = "test-secret"
+        os.environ.pop("ORDER_TYPE", None)
+        os.environ.pop("MAX_QTY_MULT", None)
+        os.environ.pop("RESET_COMMENT", None)
+        os.environ.pop("RESET_SOURCE", None)
+        bot._load_token = boom
+        bot._quiet_issue = boom
+
+        for moment in (christmas_am, christmas_pm, thanks_am, july_pm):
+            called.clear()
+            bot._now_kst = lambda m=moment: m
+            code, out = _capture(bot._main_once)
+            assert code == (0, False), out
+            assert called == [], out
+            assert out.strip() == "skip: market holiday"
+
+        for moment in (ordinary_am, ordinary_pm, eve_am, friday_am):
+            _expect_broker(moment)
+
+        os.environ["RESET_COMMENT"] = "reset"
+        _expect_broker(christmas_am)
+        os.environ.pop("RESET_COMMENT", None)
+        os.environ["RESET_SOURCE"] = "issue_comment"
+        _expect_broker(christmas_am)
+        os.environ["RESET_SOURCE"] = "workflow_dispatch"
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        _expect_broker(christmas_pm)
+
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["RESET_SOURCE"] = "schedule"
+        os.environ.pop("RESET_COMMENT", None)
+        placed.clear()
+        cancelled.clear()
+        bot._now_kst = lambda: christmas_pm
+        code, out = _capture(
+            lambda: bot.run(
+                "reset",
+                "schedule",
+                christmas_pm,
+                _et_of(christmas_pm),
+                [{"ticker": "NAIL", "side": "buy", "price": 28, "qty": 10, "orr_no": 1}],
+                [],
+                _fresh(),
+                _actions(),
+            )
+        )
+        assert code == 0, out
+        assert out.strip() == "skip: market holiday"
+        assert placed == []
+        assert cancelled == []
+
+        def _heal(moment, source):
+            os.environ["RESET_SOURCE"] = source
+            os.environ.pop("RESET_COMMENT", None)
+            bot._now_kst = lambda: moment
+            placed.clear()
+            cancelled.clear()
+            return _capture(
+                lambda: bot.run(
+                    "intraday",
+                    "schedule",
+                    moment,
+                    _et_of(moment),
+                    [],
+                    [],
+                    _fresh(),
+                    _actions(),
+                )
+            )
+
+        code, out = _heal(christmas_am, "schedule")
+        assert code == 0, out
+        assert out.strip() == "skip: market holiday"
+        assert "reset heal" not in out
+        assert placed == []
+        assert cancelled == []
+
+        code, out = _heal(christmas_am, "issue_comment")
+        assert code == 0, out
+        assert "skip: market holiday" not in out
+        assert "reset heal" in out
+        assert len(placed) == len(wanted)
+        assert cancelled == []
+
+        code, out = _heal(ordinary_am, "schedule")
+        assert code == 0, out
+        assert "skip: market holiday" not in out
+        assert "reset heal" in out
+        assert len(placed) == len(wanted)
+        assert cancelled == []
+
+        os.environ["RESET_COMMENT"] = "reset"
+        os.environ["RESET_SOURCE"] = "issue_comment"
+        placed.clear()
+        cancelled.clear()
+        bot._now_kst = lambda: christmas_am
+        code, out = _capture(
+            lambda: bot.run(
+                "reset",
+                "schedule",
+                christmas_am,
+                _et_of(christmas_am),
+                [],
+                [],
+                _fresh(),
+                _actions(),
+            )
+        )
+        assert code == 0, out
+        assert "skip: market holiday" not in out
+        assert "order type 63" in out
+        assert len(placed) == len(wanted)
+        assert cancelled == []
+    finally:
+        bot._now_kst = old_now
+        bot._load_token = old_token
+        bot._quiet_issue = old_issue
+        gb._issue_token = old_hook
+        gb._key, gb._secret, gb._emit = old_key, old_secret, old_emit
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def test_saved_token_keeps_a_stamp():
     directory = tempfile.mkdtemp()
     path = os.path.join(directory, "token.json")
@@ -3149,6 +3391,7 @@ def main():
         test_ladder_reissues_a_rejected_saved_token()
         test_unexecuted_shape_is_not_an_empty_book()
         test_transient_retry_does_not_save_or_leave_the_slot()
+        test_scheduled_reset_skips_nyse_holiday()
         test_saved_token_keeps_a_stamp()
     finally:
         bot._now_kst = _ORIG_NOW
@@ -3158,6 +3401,7 @@ def main():
         os.environ.pop("LADDER_MODE", None)
         os.environ.pop("CANCEL_DUP", None)
         os.environ.pop("RESET_COMMENT", None)
+        os.environ.pop("RESET_SOURCE", None)
     print("OK order type")
     return 0
 

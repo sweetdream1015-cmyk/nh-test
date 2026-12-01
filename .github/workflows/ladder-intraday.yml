@@ -104,6 +104,7 @@ jobs:
       - name: Run ladder intraday
         env:
           LADDER_MODE: intraday
+          RESET_SOURCE: ${{ github.event_name }}
           LIVE_TRADING: ${{ vars.LIVE_TRADING }}
           LIVE_TICKERS: ${{ vars.LIVE_TICKERS }}
           MAX_QTY_MULT: ${{ vars.MAX_QTY_MULT }}
@@ -117,6 +118,8 @@ jobs:
         # GITHUB_*, so a kick sets it on the process. That is the scheduled
         # intraday path, including the time guards. schedule,
         # workflow_dispatch, and push keep the event name GitHub set.
+        # RESET_SOURCE stays the original event, so a cron does not heal
+        # a reset on a full-day NYSE holiday and a kick still can.
         run: |
           if [ "$GITHUB_EVENT_NAME" = "issue_comment" ]; then
             GITHUB_EVENT_NAME=schedule python3 ladder_bot.py

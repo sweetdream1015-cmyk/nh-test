@@ -766,6 +766,8 @@ def test_workflows_and_restore_do_not_touch_ladder():
     assert 'cron: "11 1 * * 1-5"' in tqqq_yml
     assert 'cron: "11 9 * * 1-5"' in tqqq_yml
     assert tqqq_yml.count("cron:") == 2
+    assert "RESET_SOURCE:" in tqqq_yml
+    assert "cancel-in-progress: false" in tqqq_yml
     assert "TQQQ_LIVE" in tqqq_yml
     assert 'NHPLUG_ACCOUNT_SUFFIX: "201-12"' in tqqq_yml
     assert "startsWith(github.event.comment.body, 'tqqq-reset')" in tqqq_yml
@@ -1213,6 +1215,108 @@ def test_main_stops_before_broker():
         tqqq._issue_token = old_issue
 
 
+def test_schedule_skips_nyse_holiday():
+    """Cron skips Christmas and runs a normal Tuesday. A comment still runs."""
+    christmas = datetime(2026, 12, 25, 10, 11, tzinfo=bot.KST)
+    evening = datetime(2026, 12, 25, 18, 11, tzinfo=bot.KST)
+    ordinary = datetime(2026, 12, 1, 10, 11, tzinfo=bot.KST)
+    ordinary_evening = datetime(2026, 12, 1, 18, 11, tzinfo=bot.KST)
+    assert christmas.strftime("%A") == "Friday"
+    assert ordinary.strftime("%A") == "Tuesday"
+    assert bot._nyse_holiday(christmas) and bot._nyse_holiday(evening)
+    assert not bot._nyse_holiday(ordinary)
+    assert not bot._nyse_holiday(ordinary_evening)
+    assert not bot._nyse_holiday(datetime(2026, 12, 24, 18, 11, tzinfo=bot.KST))
+    payload = _payload(_row("01", _SECOND))
+    os.environ["TQQQ_STATE_PATH"] = os.path.join(tempfile.mkdtemp(), "state.json")
+    os.environ["NHPLUG_ACCOUNT_SUFFIX"] = "201-12"
+    os.environ["TQQQ_LIVE"] = "on"
+    os.environ["GITHUB_EVENT_NAME"] = "schedule"
+    os.environ["NHPLUG_APP_KEY"] = "k" * 8
+    os.environ["NHPLUG_APP_SECRET"] = "s" * 8
+    os.environ.pop("TQQQ_COMMENT", None)
+    os.environ.pop("RESET_SOURCE", None)
+    os.environ.pop("ORDER_TYPE", None)
+
+    def acctinfo():
+        raise AssertionError("acctinfo")
+
+    for moment in (christmas, evening):
+        _freeze(moment)
+        code, out = _capture(
+            lambda m=moment: tqqq.execute(
+                lambda: m,
+                acctinfo,
+                _inquiry([], []),
+                _place_for({}, "raise"),
+                sleep=lambda _seconds: None,
+                gap=0,
+            )
+        )
+        assert code == 0, out
+        assert out.strip() == "skip: market holiday"
+        assert "ORDER" not in out
+        assert "plan" not in out
+
+    hit = {"n": 0}
+
+    def acctinfo_ok():
+        hit["n"] += 1
+        return 200, payload
+
+    def _ran(moment):
+        hit["n"] = 0
+        _freeze(moment)
+        world = {"placed": []}
+        code, out = _capture(
+            lambda m=moment: tqqq.execute(
+                lambda: m,
+                acctinfo_ok,
+                _inquiry([], []),
+                _place_for(world, True),
+                sleep=lambda _seconds: None,
+                gap=0,
+            )
+        )
+        assert hit["n"] >= 1, out
+        assert "skip: market holiday" not in out
+        assert code == 0, out
+        return out
+
+    out = _ran(ordinary)
+    assert "order type 63" in out
+    out = _ran(ordinary_evening)
+    assert "order type 61" in out
+
+    os.environ["TQQQ_COMMENT"] = "tqqq-reset"
+    out = _ran(christmas)
+    assert "order type 63" in out
+    os.environ.pop("TQQQ_COMMENT", None)
+    os.environ["RESET_SOURCE"] = "issue_comment"
+    out = _ran(evening)
+    assert "order type 61" in out
+    os.environ["RESET_SOURCE"] = "workflow_dispatch"
+    os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+    _ran(christmas)
+
+    old_issue = tqqq._issue_token
+
+    def boom(_key, _secret):
+        raise AssertionError("token")
+
+    tqqq._issue_token = boom
+    try:
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ.pop("TQQQ_COMMENT", None)
+        os.environ.pop("RESET_SOURCE", None)
+        _freeze(christmas)
+        code, out = _capture(tqqq.main)
+        assert code == 0, out
+        assert out.strip() == "skip: market holiday"
+    finally:
+        tqqq._issue_token = old_issue
+
+
 def main():
     names = (
         "LIVE_TRADING",
@@ -1220,8 +1324,11 @@ def main():
         "NHPLUG_ACCOUNT_SUFFIX",
         "TQQQ_STATE_PATH",
         "TQQQ_COMMENT",
+        "RESET_SOURCE",
         "ORDER_TYPE",
         "GITHUB_EVENT_NAME",
+        "NHPLUG_APP_KEY",
+        "NHPLUG_APP_SECRET",
     )
     saved = {name: os.environ.get(name) for name in names}
     try:
@@ -1247,6 +1354,7 @@ def main():
         test_rejected_token_is_minted_once_and_saved()
         test_tqqq_logs_each_order_and_the_open_book()
         test_main_stops_before_broker()
+        test_schedule_skips_nyse_holiday()
         print("OK tqqq")
     finally:
         bot._now_kst = _ORIG_NOW

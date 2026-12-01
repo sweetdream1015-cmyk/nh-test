@@ -32,6 +32,14 @@ on:
     - cron: "0 1 * * 1-5"
     - cron: "2 1 * * 1-5"
     - cron: "4 1 * * 1-5"
+    # Same clock as the issue #18 `reset` comment, so a missed comment
+    # still runs this reset. 10:11 KST = 01:11 UTC (day session).
+    # 18:11 KST = 09:11 UTC (US premarket). GitHub cron is often late.
+    # These use the scheduled path: time guards, reset_done, and live
+    # orders when LIVE_TRADING is on. A full-day NYSE holiday skips
+    # before any cancel or place. A reset comment does not take that skip.
+    - cron: "11 1 * * 1-5"
+    - cron: "11 9 * * 1-5"
   issue_comment:
     types: [created]
   push:
@@ -115,6 +123,7 @@ jobs:
       - name: Run ladder reset
         env:
           LADDER_MODE: reset
+          RESET_SOURCE: ${{ github.event_name }}
           RESET_COMMENT: ${{ github.event_name == 'issue_comment' && github.event.comment.body || '' }}
           LIVE_TRADING: ${{ vars.LIVE_TRADING }}
           LIVE_TICKERS: ${{ vars.LIVE_TICKERS }}
