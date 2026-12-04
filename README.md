@@ -56,3 +56,46 @@ The TQQQ program is separate from the SOXL/KORU/NAIL ladder. It trades only the 
 It runs weekdays at 10:11 KST (day session, order type 63) and 18:11 KST (US premarket, order type 61). On issue **#18**, from the repository owner account, a new comment whose body starts with `tqqq-reset` runs the same reset.
 
 Orders stay off until the repository variable `TQQQ_LIVE` is exactly `on`. While it is unset or any other value, the run prints each planned buy with its price and quantity and places nothing. Do not set `NHPLUG_ACCOUNT_SUFFIX` on the ladder workflows. The TQQQ workflow sets it to `201-12` for itself.
+
+## KODEX 200 target weekly covered call
+
+This program is separate from the overseas ladder and from TQQQ. It buys one Korean ETF, KODEX 200타겟위클리커버드콜, KRX code `498400`, on the type-01 account whose number contains `201-12`. The workflow sets `NHPLUG_ACCOUNT_SUFFIX` to `201-12` for itself. Do not set that variable on the ladder workflows.
+
+It is a ladder of limit buys, one rung at a time. A rung is a price and a share count. The book is:
+
+| Rung | Limit (KRW) | Shares |
+| --- | --- | --- |
+| 0 | 12500 | 500 |
+| 1 | 11300 | 600 |
+| 2 | 10300 | 700 |
+| 3 | 9400 | 800 |
+| 4 | 8600 | 900 |
+| 5 | 7900 | 1000 |
+
+The first run starts at rung 0 with nothing filled. A partial fill reduces the remaining shares of the current rung and leaves the resting order in place. When the remaining shares reach zero, the bot advances to the next rung. If that happens before 15:20 KST, it places the next buy in the same run. At or after 15:20 KST it records the fill and waits for the next session. After rung 5 fills, it stops.
+
+Domestic day orders expire at the close. There is no good-till-cancelled order, so each trading day the bot places the current rung again when no buy of its own is still open. It keeps at most one live buy. It does not cancel overseas orders. The only cancel it sends is a domestic cancel for `498400`, and only for an order number it stored (a rung change, or a dispatch that moves the starting rung). Another open order in that account, including TQQQ and TLTW, is left alone.
+
+Progress is stored in `.kodex-cc-state/state.json` (rung, remaining shares, last order number and date). The workflow restores it from the Actions cache and from the `kodex-cc-state` artifact, the same way the TQQQ job keeps its own file. The ladder state file is not read or written.
+
+The job runs on weekdays at 09:05, 10:07, 11:37, 13:07, 14:37, and 15:17 KST. Those are 00:05, 01:07, 02:37, 04:07, 05:37, and 06:17 UTC. It has its own concurrency group and no issue comment. A Korean market holiday, including the December 31 year-end close, prints `skip: market holiday` and does not call the broker. Weekends do the same.
+
+Orders stay off until the repository variable `KODEX_CC_LIVE` is exactly `on`. While it is unset or any other value, the run still reads the account and prints the buy it would send, and it does not call the order endpoints. A dry run looks like this:
+
+```
+OPEN balance 498400 qty 0
+OPEN 498400 none
+ORDER 498400 BUY 12500 qty 500 dry
+OK dry
+```
+
+A fill on the resting order looks like this:
+
+```
+OPEN balance 498400 qty 100
+OPEN 498400 BUY 12500 qty 400 no 77
+FILL 498400 12500 qty 100 remaining 400
+OK dry
+```
+
+Actions → kodex-cc-ladder → Run workflow. The optional `start_rung` input (`0` through `5`) replaces the saved rung with that rung's full quantity. Leave it empty to keep the saved progress. A scheduled run never sets it.
