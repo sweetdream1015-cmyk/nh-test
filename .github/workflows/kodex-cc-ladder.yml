@@ -1,0 +1,109 @@
+name: kodex-cc-ladder
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_rung:
+        description: "Override the starting rung (0-5). Leave empty to keep the saved rung."
+        required: false
+        default: ""
+        type: string
+  schedule:
+    # Weekdays, Korea Standard Time. GitHub cron is UTC (KST = UTC+9).
+    # 09:05 KST places the working rung. Later runs record fills and, when
+    # the rung is complete and the clock is before 15:20 KST, place the
+    # next one. Schedule and workflow_dispatch are the only triggers.
+    - cron: "5 0 * * 1-5" # 09:05 KST
+    - cron: "7 1 * * 1-5" # 10:07 KST
+    - cron: "37 2 * * 1-5" # 11:37 KST
+    - cron: "7 4 * * 1-5" # 13:07 KST
+    - cron: "37 5 * * 1-5" # 14:37 KST
+    - cron: "17 6 * * 1-5" # 15:17 KST
+
+concurrency:
+  group: kodex-cc-ladder
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  kodex-cc-ladder:
+    name: kodex-cc-ladder
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore access token
+        uses: actions/cache@v4
+        with:
+          path: .nhplug-token
+          key: nhplug-token-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            nhplug-token-
+
+      - name: Restore saved access token
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NHPLUG_TOKEN_PATH: .nhplug-token/token.json
+        run: python3 restore_token.py
+
+      - name: Restore kodex state
+        uses: actions/cache@v4
+        with:
+          path: .kodex-cc-state
+          key: kodex-cc-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            kodex-cc-state-
+
+      - name: Restore kodex state artifact
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          KODEX_CC_STATE_PATH: .kodex-cc-state/state.json
+        run: python3 restore_kodex_cc_state.py
+
+      # The shared token is one app-wide credential. Wait, then read the
+      # cache again, so a ladder job that minted in this same minute is
+      # reused instead of revoked.
+      - name: Wait for the shared token
+        run: sleep 30
+
+      - name: Restore access token again
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NHPLUG_TOKEN_PATH: .nhplug-token/token.json
+        run: python3 restore_token.py
+
+      - name: Run kodex ladder
+        env:
+          KODEX_CC_LIVE: ${{ vars.KODEX_CC_LIVE || 'off' }}
+          KODEX_CC_START_RUNG: ${{ github.event_name == 'workflow_dispatch' && inputs.start_rung || '' }}
+          NHPLUG_ACCOUNT_SUFFIX: "201-12"
+          NHPLUG_APP_KEY: ${{ secrets.NHPLUG_APP_KEY }}
+          NHPLUG_APP_SECRET: ${{ secrets.NHPLUG_APP_SECRET }}
+          NHPLUG_TOKEN_PATH: .nhplug-token/token.json
+          KODEX_CC_STATE_PATH: .kodex-cc-state/state.json
+        run: python3 kodex_cc_bot.py
+
+      - name: Upload kodex state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kodex-cc-state
+          path: .kodex-cc-state/state.json
+          retention-days: 30
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+      - name: Upload access token
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nhplug-token
+          path: .nhplug-token/token.json
+          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: ignore

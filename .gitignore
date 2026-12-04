@@ -2,4 +2,5 @@
 .tqqq-token/
 .ladder-state/
 .tqqq-state/
+.kodex-cc-state/
 __pycache__/
