@@ -11,8 +11,10 @@ on:
   schedule:
     # Weekdays, Korea Standard Time. GitHub cron is UTC (KST = UTC+9).
     # 09:05 KST places the working rung. Later runs record fills and, when
-    # the rung is complete and the clock is before 15:20 KST, place the
-    # next one. Schedule and workflow_dispatch are the only triggers.
+    # the rung is complete and the clock is in the regular session
+    # (09:00 KST inclusive, before 15:20 KST), place the next one.
+    # A delayed run before 09:00 KST skips and does not send an order.
+    # Schedule and workflow_dispatch are the only triggers.
     - cron: "5 0 * * 1-5" # 09:05 KST
     - cron: "7 1 * * 1-5" # 10:07 KST
     - cron: "37 2 * * 1-5" # 11:37 KST

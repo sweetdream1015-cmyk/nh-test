@@ -72,15 +72,15 @@ It is a ladder of limit buys, one rung at a time. A rung is a price and a share 
 | 4 | 8600 | 900 |
 | 5 | 7900 | 1000 |
 
-The first run starts at rung 0 with nothing filled. A partial fill reduces the remaining shares of the current rung and leaves the resting order in place. When the remaining shares reach zero, the bot advances to the next rung. If that happens before 15:20 KST, it places the next buy in the same run. At or after 15:20 KST it records the fill and waits for the next session. After rung 5 fills, it stops.
+The first run starts at rung 0 with nothing filled. A partial fill reduces the remaining shares of the current rung and leaves the resting order in place. When the remaining shares reach zero, the bot advances to the next rung. If that happens during the KRX regular session, from 09:00 KST and before 15:20 KST, it places the next buy in the same run. Before 09:00 KST, or at or after 15:20 KST, it records the fill and does not send a buy. After rung 5 fills, it stops.
 
 Domestic day orders expire at the close. There is no good-till-cancelled order, so each trading day the bot places the current rung again when no buy of its own is still open. It keeps at most one live buy. It does not cancel overseas orders. The only cancel it sends is a domestic cancel for `498400`, and only for an order number it stored (a rung change, or a dispatch that moves the starting rung). Another open order in that account, including TQQQ and TLTW, is left alone.
 
 Progress is stored in `.kodex-cc-state/state.json` (rung, remaining shares, last order number and date). The workflow restores it from the Actions cache and from the `kodex-cc-state` artifact, the same way the TQQQ job keeps its own file. The ladder state file is not read or written.
 
-The job runs on weekdays at 09:05, 10:07, 11:37, 13:07, 14:37, and 15:17 KST. Those are 00:05, 01:07, 02:37, 04:07, 05:37, and 06:17 UTC. It has its own concurrency group and no issue comment. A Korean market holiday, including the December 31 year-end close, prints `skip: market holiday` and does not call the broker. Weekends do the same.
+The job runs on weekdays at 09:05, 10:07, 11:37, 13:07, 14:37, and 15:17 KST. Those are 00:05, 01:07, 02:37, 04:07, 05:37, and 06:17 UTC. It has its own concurrency group and no issue comment. A Korean market holiday, including the December 31 year-end close, prints `skip: market holiday` and does not call the broker. Weekends do the same. A weekday run before 09:00 KST prints `skip: before 09:00` and does not call the order endpoints. A run that would buy at or after 15:20 KST prints `skip: after 15:20` and does not send that buy. If NH answers `rsp_cd` 23962, the run prints `skip: KRX closed` and exits successfully. Other broker rejects still fail.
 
-Orders stay off until the repository variable `KODEX_CC_LIVE` is exactly `on`. While it is unset or any other value, the run still reads the account and prints the buy it would send, and it does not call the order endpoints. A dry run looks like this:
+Orders stay off until the repository variable `KODEX_CC_LIVE` is exactly `on`. While it is unset or any other value, the run still reads the account and, during the regular session, prints the buy it would send. It does not call the order endpoints. A dry run looks like this:
 
 ```
 OPEN balance 498400 qty 0

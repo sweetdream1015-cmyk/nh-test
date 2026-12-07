@@ -11,8 +11,10 @@ contains 201-12. Rungs, in order:
      7900 x 1000
 
 A partial fill reduces the remaining quantity of the current rung. A
-full fill advances to the next rung. The next buy is sent the same day
-only before 15:20 KST. After the last rung fills, the bot stops.
+full fill advances to the next rung. The next buy is sent only during
+the KRX regular session, 09:00 KST inclusive and before 15:20 KST.
+Before the open, and from the closing auction on, the bot records
+fills and does not send a buy. After the last rung fills, the bot stops.
 
 KRX day orders expire at the close. There is no GTC, so a rung that is
 still open is left alone and a rung with nothing working is placed
@@ -49,8 +51,13 @@ RUNGS = (
 CODE = "498400"
 PROGRAM = "kodex-cc"
 _SUFFIX = "20112"
-# Regular-session closing auction starts at 15:20 KST. No new buy then.
+# Regular session is 09:00 KST inclusive. The closing auction starts
+# at 15:20 KST, and a new buy is not sent then or before the open.
+_OPEN = 9 * 60
 _CUTOFF = 15 * 60 + 20
+# NH rsp_cd when KRX is not in a trading session.
+_KRX_CLOSED_CD = "23962"
+_KRX_CLOSED = object()
 
 # Weekday KRX closures for 2026 and 2027, including the exchange's
 # year-end close on Dec 31. Weekends are closed separately.
@@ -141,10 +148,31 @@ def market_closed(now):
     return day in _HOLIDAYS
 
 
-def before_cutoff(now):
-    """True when a new day order may still be sent (before 15:20 KST)."""
+def _minutes(now):
     clock = _as_kst(now)
-    return clock.hour * 60 + clock.minute < _CUTOFF
+    return clock.hour * 60 + clock.minute
+
+
+def session_skip(now):
+    """Skip line outside 09:00 to 15:20 KST, or None while that session is open.
+
+    09:00 is open. 15:20 is the closing auction and is closed. Weekends
+    and holidays are market_closed, which main handles before this.
+    """
+    minutes = _minutes(now)
+    if minutes < _OPEN:
+        return "skip: before 09:00"
+    if minutes >= _CUTOFF:
+        return "skip: after 15:20"
+    return None
+
+
+def before_cutoff(now):
+    """True when a new day order may still be sent.
+
+    The regular session is 09:00 KST inclusive and ends at 15:20 KST.
+    """
+    return session_skip(now) is None
 
 
 def _live():
@@ -784,8 +812,21 @@ def _balance_qty(rows):
     return total
 
 
+def _krx_closed(payload):
+    """True for broker code 23962, KRX is not open for trading."""
+    if not isinstance(payload, dict):
+        return False
+    raw = payload.get("rsp_cd")
+    if raw == 23962:
+        return True
+    code, _msg = gb._rsp(payload)
+    return code == _KRX_CLOSED_CD
+
+
 def _post_object(name, url, body):
     status, _headers, payload = gb._post_bearer(url, gb._json_body(body), {})
+    if _krx_closed(payload):
+        return _KRX_CLOSED
     if status != 200 or not isinstance(payload, dict):
         _log_http(name, status, payload if isinstance(payload, dict) else {})
         return None
@@ -884,30 +925,42 @@ def _log_fills(fills):
 def run_once(state, fill_rows, open_rows, balance_qty, now, live, override=None, place=None, cancel=None):
     """Apply fills, then cancel and place at most one buy.
 
-    `place(price, qty)` returns ("ok", order_no), ("short", ""), or
-    ("reject", ""). `cancel(order_no)` returns True on success. Neither
-    is called when `live` is false.
+    `place(price, qty)` returns ("ok", order_no), ("short", ""),
+    ("closed", ""), or ("reject", ""). `cancel(order_no)` returns True
+    on success, "closed" when the broker reports KRX is shut, or False.
+    Neither is called when `live` is false.
     """
     result = plan(state, fill_rows, open_rows, now, override)
     current = result["state"]
     print("OPEN balance 498400 qty %s" % (balance_qty,))
     _log_open(open_rows, result["done"])
     _log_fills(result["fills"])
-    if result["cancel_no"]:
+    # Before the open, do not call cancel or cash buy. At or after 15:20
+    # a resting cancel is still sent, matching the previous cutoff.
+    early = session_skip(now) == "skip: before 09:00"
+    closed = False
+    if result["cancel_no"] and not early:
         if not live:
             print("CANCEL 498400 no %s dry" % (result["cancel_no"],))
         else:
-            ok = False
+            outcome = False
             if cancel is not None:
-                ok = cancel(result["cancel_no"]) is True
-            if not ok:
+                outcome = cancel(result["cancel_no"])
+            if outcome == "closed":
+                closed = True
+            elif outcome is not True:
                 print("ERROR reject")
                 return 1, current
-            print("CANCEL 498400 no %s placed" % (result["cancel_no"],))
-            current["cancel_no"] = ""
-    if result["waiting"]:
-        print("skip: after 15:20")
-    if result["place"]:
+            else:
+                print("CANCEL 498400 no %s placed" % (result["cancel_no"],))
+                current["cancel_no"] = ""
+    if early:
+        print("skip: before 09:00")
+    elif closed:
+        print("skip: KRX closed")
+    elif result["waiting"]:
+        print(session_skip(now) or "skip: after 15:20")
+    if result["place"] and not closed and not early:
         price, qty = result["place"]
         if not live:
             print("ORDER 498400 BUY %s qty %s dry" % (price, qty))
@@ -918,15 +971,18 @@ def run_once(state, fill_rows, open_rows, balance_qty, now, live, override=None,
             if kind == "short":
                 print("ERROR buyable short")
                 return 1, current
-            if kind != "ok" or not number:
+            if kind == "closed":
+                print("skip: KRX closed")
+            elif kind != "ok" or not number:
                 print("ERROR reject")
                 return 1, current
-            current["order_no"] = number
-            current["order_date"] = _day_text(now)
-            current["order_qty"] = qty
-            current["order_filled"] = 0
-            current["cancel_no"] = ""
-            print("ORDER 498400 BUY %s qty %s placed" % (price, qty))
+            else:
+                current["order_no"] = number
+                current["order_date"] = _day_text(now)
+                current["order_qty"] = qty
+                current["order_filled"] = 0
+                current["cancel_no"] = ""
+                print("ORDER 498400 BUY %s qty %s placed" % (price, qty))
     print("OK live" if live else "OK dry")
     return 0, current
 
@@ -1027,12 +1083,18 @@ def main():
     live = _live()
 
     def place(price, qty):
+        if session_skip(now):
+            return "closed", ""
         block = _post_object("buyableQuantity", BUYABLE_URL, buyable_body(account, price))
+        if block is _KRX_CLOSED:
+            return "closed", ""
         if block is None:
             return "reject", ""
         if not _enough_cash(block, qty):
             return "short", ""
         sent = _post_object("cashBuy", BUY_URL, buy_body(account, price, qty))
+        if sent is _KRX_CLOSED:
+            return "closed", ""
         number = _order_block_no(sent)
         if not number:
             return "reject", ""
@@ -1042,6 +1104,8 @@ def main():
         if not _open_number(open_rows, order_no):
             return False
         sent = _post_object("cancel", CANCEL_URL, cancel_body(account, order_no))
+        if sent is _KRX_CLOSED:
+            return "closed"
         return _order_block_no(sent) != ""
 
     code, updated = run_once(

@@ -32,6 +32,51 @@ def _capture(fn):
     return result, buf.getvalue()
 
 
+def _run_main(now, post, state=None):
+    """Run kodex.main at `now` with a fake broker. Returns code, output, path."""
+    directory = tempfile.mkdtemp()
+    path = os.path.join(directory, "state.json")
+    token_path = os.path.join(directory, "token.json")
+    os.environ["KODEX_CC_STATE_PATH"] = path
+    os.environ["NHPLUG_TOKEN_PATH"] = token_path
+    os.environ["NHPLUG_ACCOUNT_SUFFIX"] = "201-12"
+    os.environ["NHPLUG_APP_KEY"] = "k" * 8
+    os.environ["NHPLUG_APP_SECRET"] = "s" * 8
+    os.environ["KODEX_CC_LIVE"] = "on"
+    os.environ.pop("KODEX_CC_START_RUNG", None)
+    with open(token_path, "w", encoding="utf-8") as handle:
+        json.dump({"access_token": "t" * 24, "expires_at": 9999999999}, handle)
+    if state is not None:
+        assert kodex.save_state(state) is True
+    old = (bot._now_kst, bot._TOKEN_PATH, gb._post_bearer)
+    bot._TOKEN_PATH = token_path
+    bot._now_kst = lambda: now
+    gb._post_bearer = post
+    try:
+        code, out = _capture(kodex.main)
+    finally:
+        bot._now_kst, bot._TOKEN_PATH, gb._post_bearer = old
+    return code, out, path
+
+
+def _acctinfo():
+    return 200, {}, {
+        "rsp_cd": "00000",
+        "rsp_msg": "완료",
+        "Output_0": [{"acct_type": "01", "acct_no": "201-12-681235"}],
+    }
+
+
+def _book(url, rows):
+    payload = {"rsp_cd": "00000", "rsp_msg": "조회가 완료되었습니다."}
+    if url.endswith("/balance"):
+        payload["Output_0"] = {"dca": 1}
+        payload["Output_1"] = [{"iem_cd": "498400", "itg_bnc_qty": 0}]
+    else:
+        payload["Output_0"] = rows
+    return 200, {"cts_flag": "N"}, payload
+
+
 def _buy(price, qty, filled, number, remain=None, code="498400", side="현금매수"):
     if remain is None:
         remain = qty - filled
@@ -124,6 +169,297 @@ def test_code_and_hours():
     assert datetime(2026, 12, 4).date() not in kodex._HOLIDAYS
     assert kodex.market_closed(datetime(2026, 12, 31, 10, 0, tzinfo=bot.KST))
     assert kodex.market_closed(datetime(2027, 12, 31, 10, 0, tzinfo=bot.KST))
+
+
+def _at(hour, minute):
+    return datetime(2026, 12, 4, hour, minute, tzinfo=bot.KST)
+
+
+def test_regular_session_guard():
+    """Outside 09:00-15:20 KST the bot skips and does not send an order."""
+    cases = (
+        (0, 5, False, "skip: before 09:00"),
+        (8, 59, False, "skip: before 09:00"),
+        (9, 0, True, None),
+        (15, 19, True, None),
+        (15, 20, False, "skip: after 15:20"),
+    )
+    for hour, minute, open_session, message in cases:
+        moment = _at(hour, minute)
+        assert kodex.before_cutoff(moment) is open_session
+        assert kodex.session_skip(moment) == message
+        assert not kodex.market_closed(moment)
+
+    def boom(*_args):
+        raise AssertionError("order")
+
+    for moment in (_at(0, 5), _at(8, 59)):
+        code, out = _capture(
+            lambda moment=moment: kodex.run_once(
+                kodex.fresh_state(), [], [], 0, moment, True, None, boom, boom
+            )
+        )
+        assert code[0] == 0, out
+        assert "skip: before 09:00" in out
+        assert "ERROR" not in out
+        assert "ORDER" not in out
+        assert out.endswith("OK live\n")
+
+    code, out = _capture(
+        lambda: kodex.run_once(
+            kodex.fresh_state(), [], [], 0, _at(0, 5), False, None, boom, boom
+        )
+    )
+    assert code[0] == 0, out
+    assert "skip: before 09:00" in out
+    assert "ORDER" not in out
+    assert out.endswith("OK dry\n")
+
+    held = _state(number="77", qty=500, remaining=500)
+    row = _buy(12500, 500, 500, 77, remain=0)
+    advanced = kodex.plan(held, [row], [], _at(0, 5))
+    assert advanced["fills"] == [(12500, 500, 0)]
+    assert advanced["state"]["rung"] == 1
+    assert advanced["state"]["remaining"] == 600
+    assert advanced["place"] is None
+    assert advanced["waiting"] is True
+    code, out = _capture(
+        lambda: kodex.run_once(held, [row], [], 500, _at(0, 5), True, None, boom, boom)
+    )
+    assert code[0] == 0, out
+    assert "FILL 498400 12500 qty 500 remaining 0" in out
+    assert "skip: before 09:00" in out
+    assert code[1]["rung"] == 1
+    assert code[1]["order_no"] == ""
+
+    calls = []
+
+    def place(price, qty):
+        calls.append((price, qty))
+        return "ok", "501"
+
+    for moment in (_at(9, 0), _at(15, 19)):
+        calls.clear()
+        code, out = _capture(
+            lambda moment=moment: kodex.run_once(
+                kodex.fresh_state(), [], [], 0, moment, True, None, place, boom
+            )
+        )
+        assert code[0] == 0, out
+        assert calls == [(12500, 500)]
+        assert "ORDER 498400 BUY 12500 qty 500 placed" in out
+        assert "skip:" not in out
+
+    code, out = _capture(
+        lambda: kodex.run_once(
+            kodex.fresh_state(), [], [], 0, _at(15, 20), True, None, boom, boom
+        )
+    )
+    assert code[0] == 0, out
+    assert "skip: after 15:20" in out
+    assert "skip: before 09:00" not in out
+    assert "ORDER" not in out
+
+    # A cancel already in flight still goes out at the close. Before the
+    # open it stays saved and the order API is not called.
+    resting = _state(number="77", qty=500, remaining=500)
+    resting["cancel_no"] = "77"
+    open_row = _buy(12500, 500, 0, "77", remain=500)
+
+    def cancel(number):
+        calls.append(number)
+        return True
+
+    calls.clear()
+    code, out = _capture(
+        lambda: kodex.run_once(
+            resting, [], [open_row], 0, _at(15, 20), True, None, boom, cancel
+        )
+    )
+    assert calls == ["77"]
+    assert "CANCEL 498400 no 77 placed" in out
+    assert "ORDER" not in out
+    assert code[0] == 0
+
+    calls.clear()
+    code, out = _capture(
+        lambda: kodex.run_once(
+            resting, [], [open_row], 0, _at(0, 5), True, None, boom, cancel
+        )
+    )
+    assert calls == []
+    assert "skip: before 09:00" in out
+    assert "CANCEL" not in out
+    assert code[0] == 0
+    assert code[1]["cancel_no"] == "77"
+
+    urls = []
+    filled = _buy(12500, 500, 500, "77", remain=0)
+
+    def post(url, body, headers):
+        urls.append(url)
+        if (
+            url.endswith("/cashBuy")
+            or url.endswith("/cancel")
+            or "buyableQuantity" in url
+        ):
+            raise AssertionError(url)
+        if url.endswith("/n2/acctinfo"):
+            return _acctinfo()
+        if "dailyOrderExecution" in url:
+            sent = json.loads(body.decode("utf-8"))["Input_0"]
+            rows = [] if sent.get("ost_cns_dit") == "2" else [filled]
+            return _book(url, rows)
+        if url.endswith("/balance"):
+            return _book(url, [])
+        raise AssertionError(url)
+
+    saved = _state(number="77", qty=500, filled=0, remaining=500, day="20261203")
+    code, out, path = _run_main(_at(0, 5), post, saved)
+    assert code == 0, out
+    assert "skip: before 09:00" in out
+    assert "FILL 498400 12500 qty 500 remaining 0" in out
+    assert "ERROR" not in out
+    assert "ORDER" not in out
+    assert "201-12-681235" not in out
+    assert not any(
+        url.endswith("/cashBuy") or url.endswith("/cancel") or "buyableQuantity" in url
+        for url in urls
+    )
+    assert any("dailyOrderExecution" in url for url in urls)
+    stored = json.load(open(path, encoding="utf-8"))
+    assert stored["rung"] == 1 and stored["remaining"] == 600
+    assert stored["order_no"] == ""
+
+
+def test_krx_closed_code_is_a_skip():
+    """rsp_cd 23962 exits 0. Any other reject is still a failure."""
+    old_post = gb._post_bearer
+    try:
+        _krx_closed_code_is_a_skip()
+    finally:
+        gb._post_bearer = old_post
+
+
+def _krx_closed_code_is_a_skip():
+    def post(status, payload):
+        def _post(url, body, headers):
+            return status, {}, payload
+
+        gb._post_bearer = _post
+
+    post(400, {"rsp_cd": "23962", "rsp_msg": "KRX의 매매가능 시간이 아닙니다."})
+    code, out = _capture(lambda: kodex._post_object("cashBuy", kodex.BUY_URL, {}))
+    assert code is kodex._KRX_CLOSED
+    assert out == ""
+    post(200, {"rsp_cd": 23962, "rsp_msg": "closed"})
+    assert kodex._post_object("cashBuy", kodex.BUY_URL, {}) is kodex._KRX_CLOSED
+    post(200, {"message": {"msg_code": "23962", "usr_msg": "closed"}})
+    assert kodex._post_object("buyableQuantity", kodex.BUYABLE_URL, {}) is kodex._KRX_CLOSED
+
+    post(400, {"rsp_cd": "E100", "rsp_msg": "rejected"})
+    code, out = _capture(lambda: kodex._post_object("cashBuy", kodex.BUY_URL, {}))
+    assert code is None
+    assert "ERROR http cashBuy" in out
+    assert "rsp_cd E100" in out
+
+    def reject(price, qty):
+        return "reject", ""
+
+    code, out = _capture(
+        lambda: kodex.run_once(
+            kodex.fresh_state(), [], [], 0, _NOW, True, None, reject, None
+        )
+    )
+    assert code[0] == 1
+    assert "ERROR reject" in out
+    assert "OK live" not in out
+
+    def closed(price, qty):
+        return "closed", ""
+
+    code, out = _capture(
+        lambda: kodex.run_once(
+            kodex.fresh_state(), [], [], 0, _NOW, True, None, closed, None
+        )
+    )
+    assert code[0] == 0, out
+    assert "skip: KRX closed" in out
+    assert "ERROR" not in out
+    assert code[1]["order_no"] == ""
+
+    resting = _state(number="77", qty=500, remaining=500)
+    resting["cancel_no"] = "77"
+    open_row = _buy(12500, 500, 0, "77", remain=500)
+
+    def cancel_closed(number):
+        return "closed"
+
+    code, out = _capture(
+        lambda: kodex.run_once(
+            resting, [], [open_row], 0, _NOW, True, None, reject, cancel_closed
+        )
+    )
+    assert code[0] == 0, out
+    assert "skip: KRX closed" in out
+    assert "ERROR" not in out
+    assert "ORDER" not in out
+    assert code[1]["cancel_no"] == "77"
+
+    def inquiry(url, body, headers, order):
+        if url.endswith("/n2/acctinfo"):
+            return _acctinfo()
+        if "dailyOrderExecution" in url or url.endswith("/balance"):
+            return _book(url, [])
+        if "buyableQuantity" in url:
+            if order.get("buyable") == "closed":
+                return 200, {}, {"rsp_cd": "23962", "rsp_msg": "closed"}
+            return 200, {}, {"rsp_msg": "완료", "Output_0": {"csh_orr_pbl_qty": 500}}
+        if url.endswith("/cashBuy"):
+            order["buys"] = order.get("buys", 0) + 1
+            if order.get("buy") == "closed":
+                return 400, {}, {
+                    "rsp_cd": "23962",
+                    "rsp_msg": "KRX의 매매가능 시간이 아닙니다.",
+                }
+            return 400, {}, {"rsp_cd": "E100", "rsp_msg": "rejected"}
+        raise AssertionError(url)
+
+    closed_buyable = {"buyable": "closed"}
+
+    def post_buyable(url, body, headers):
+        return inquiry(url, body, headers, closed_buyable)
+
+    code, out, path = _run_main(_NOW, post_buyable)
+    assert code == 0, out
+    assert "skip: KRX closed" in out
+    assert "ERROR" not in out
+    assert closed_buyable.get("buys", 0) == 0
+    assert json.load(open(path, encoding="utf-8"))["order_no"] == ""
+
+    closed_order = {"buy": "closed"}
+
+    def post_order(url, body, headers):
+        return inquiry(url, body, headers, closed_order)
+
+    code, out, path = _run_main(_NOW, post_order)
+    assert code == 0, out
+    assert "skip: KRX closed" in out
+    assert "ERROR" not in out
+    assert closed_order.get("buys") == 1
+    assert json.load(open(path, encoding="utf-8"))["order_no"] == ""
+
+    other = {}
+
+    def post_other(url, body, headers):
+        return inquiry(url, body, headers, other)
+
+    code, out, _path = _run_main(_NOW, post_other)
+    assert code == 1, out
+    assert "ERROR reject" in out
+    assert "ERROR http cashBuy" in out
+    assert "rsp_cd E100" in out
+    assert "skip: KRX closed" not in out
 
 
 def test_partial_fill_reduces_remaining_and_holds_open_order():
@@ -742,6 +1078,8 @@ def main():
     try:
         test_rungs_and_fresh_state()
         test_code_and_hours()
+        test_regular_session_guard()
+        test_krx_closed_code_is_a_skip()
         test_partial_fill_reduces_remaining_and_holds_open_order()
         test_partial_then_expired_places_the_remainder()
         test_full_fill_advances_and_places_the_next_rung_before_cutoff()
