@@ -14,16 +14,29 @@ on:
     # the rung is complete and the clock is in the regular session
     # (09:00 KST inclusive, before 15:20 KST), place the next one.
     # A delayed run before 09:00 KST skips and does not send an order.
-    # Schedule and workflow_dispatch are the only triggers.
+    # These crons are the same run as an issue #18 comment whose body
+    # is kodex, so a missed comment still runs. GitHub cron is often late.
     - cron: "5 0 * * 1-5" # 09:05 KST
     - cron: "7 1 * * 1-5" # 10:07 KST
     - cron: "37 2 * * 1-5" # 11:37 KST
     - cron: "7 4 * * 1-5" # 13:07 KST
     - cron: "37 5 * * 1-5" # 14:37 KST
     - cron: "17 6 * * 1-5" # 15:17 KST
+  issue_comment:
+    types: [created]
 
 concurrency:
-  group: kodex-cc-ladder
+  # Schedule and workflow_dispatch keep this lock. A comment joins it
+  # only when the body is kodex. Any other comment still creates a run,
+  # and joining kodex-cc-ladder would cancel a kodex run that is waiting.
+  # Those runs take a private group instead.
+  group: >-
+    ${{
+      (github.event_name != 'issue_comment'
+        || github.event.comment.body == 'kodex')
+      && 'kodex-cc-ladder'
+      || format('kodex-skip-{0}', github.run_id)
+    }}
   cancel-in-progress: false
 
 permissions:
@@ -33,6 +46,18 @@ permissions:
 jobs:
   kodex-cc-ladder:
     name: kodex-cc-ladder
+    # schedule and workflow_dispatch always run. A comment runs only for
+    # the owner, on issue #18 (not a pull request, label ladder-kick),
+    # when the new comment body is exactly kodex. Any other comment
+    # skips this job before checkout, so no secret is read and no broker
+    # call is made. Editing a comment does not start a run.
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (!github.event.issue.pull_request &&
+      github.event.issue.number == 18 &&
+      contains(github.event.issue.labels.*.name, 'ladder-kick') &&
+      github.event.comment.user.login == github.repository_owner &&
+      github.event.comment.body == 'kodex')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -61,6 +86,8 @@ jobs:
           restore-keys: |
             kodex-cc-state-
 
+      # Cache saves are read-only for issue_comment. The artifact below
+      # still uploads, and the next run keeps the newer saved_at.
       - name: Restore kodex state artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}

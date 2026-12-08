@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime
@@ -886,7 +887,27 @@ def test_workflow_is_separate():
     text = open(
         os.path.join(root, ".github/workflows/kodex-cc-ladder.yml"), encoding="utf-8"
     ).read()
-    assert "issue_comment" not in text
+    assert "issue_comment:" in text
+    assert "types: [created]" in text
+    assert text.count("github.event.comment.body == 'kodex'") == 2
+    assert "startsWith(github.event.comment.body, 'kodex')" not in text
+    assert "github.event.issue.number == 18" in text
+    assert "contains(github.event.issue.labels.*.name, 'ladder-kick')" in text
+    assert "github.repository_owner" in text
+    assert "pull_request" in text
+    assert "github.event_name != 'issue_comment'" in text
+    assert "&& 'kodex-cc-ladder'" in text
+    assert "kodex-skip-" in text
+    assert 'default: ""' in text
+    assert "github.event_name == 'workflow_dispatch' && inputs.start_rung" in text
+    assert "sleep 30" in text
+    assert "restore_token.py" in text
+    # The other comment commands are a different word, so they do not
+    # select this job. kodex does not select theirs.
+    for command in ("kick", "reset", "cancel-dup", "tqqq-reset", "soxl-rebuild"):
+        assert command != "kodex"
+        assert not command.startswith("kodex")
+        assert not "kodex".startswith(command)
     for cron in (
         '"5 0 * * 1-5"',
         '"7 1 * * 1-5"',
@@ -897,7 +918,6 @@ def test_workflow_is_separate():
     ):
         assert cron in text
     assert text.count("cron:") == 6
-    assert "group: kodex-cc-ladder" in text
     assert "cancel-in-progress: false" in text
     assert "vars.KODEX_CC_LIVE" in text
     assert 'NHPLUG_ACCOUNT_SUFFIX: "201-12"' in text
@@ -920,6 +940,28 @@ def test_workflow_is_separate():
         assert "KODEX_CC" not in other
         assert "498400" not in other
         assert "kodex_cc_bot" not in other
+        assert "github.event.comment.body == 'kodex'" not in other
+    soxl = open(
+        os.path.join(root, ".github/workflows/soxl-rebuild.yml"), encoding="utf-8"
+    ).read()
+    assert "github.event.comment.body == 'kodex'" not in soxl
+    # kodex is not a prefix of those commands, and none of their
+    # comment filters is a prefix of kodex, so the commands stay apart.
+    for name in (
+        "ladder-intraday.yml",
+        "ladder-reset.yml",
+        "ladder-cancel-dup.yml",
+        "tqqq-exception.yml",
+        "soxl-rebuild.yml",
+    ):
+        other = open(os.path.join(root, ".github/workflows", name), encoding="utf-8").read()
+        prefixes = re.findall(
+            r"startsWith\(github\.event\.comment\.body, '([^']+)'\)", other
+        )
+        assert prefixes, name
+        for prefix in prefixes:
+            assert not "kodex".startswith(prefix), (name, prefix)
+            assert not prefix.startswith("kodex"), (name, prefix)
     for name in (
         "ladder-intraday.yml",
         "ladder-reset.yml",
@@ -932,6 +974,8 @@ def test_workflow_is_separate():
     assert "498400" in readme
     assert "KODEX_CC_LIVE" in readme
     assert "15:20" in readme
+    assert "\nkodex\n" in readme
+    assert "no issue comment" not in readme
 
 
 def test_main_dry_inquires_and_does_not_order():

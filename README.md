@@ -78,7 +78,17 @@ Domestic day orders expire at the close. There is no good-till-cancelled order, 
 
 Progress is stored in `.kodex-cc-state/state.json` (rung, remaining shares, last order number and date). The workflow restores it from the Actions cache and from the `kodex-cc-state` artifact, the same way the TQQQ job keeps its own file. The ladder state file is not read or written.
 
-The job runs on weekdays at 09:05, 10:07, 11:37, 13:07, 14:37, and 15:17 KST. Those are 00:05, 01:07, 02:37, 04:07, 05:37, and 06:17 UTC. It has its own concurrency group and no issue comment. A Korean market holiday, including the December 31 year-end close, prints `skip: market holiday` and does not call the broker. Weekends do the same. A weekday run before 09:00 KST prints `skip: before 09:00` and does not call the order endpoints. A run that would buy at or after 15:20 KST prints `skip: after 15:20` and does not send that buy. If NH answers `rsp_cd` 23962, the run prints `skip: KRX closed` and exits successfully. Other broker rejects still fail.
+The job runs on weekdays at 09:05, 10:07, 11:37, 13:07, 14:37, and 15:17 KST. Those are 00:05, 01:07, 02:37, 04:07, 05:37, and 06:17 UTC. It has its own concurrency group, so a second run waits and does not place a duplicate order.
+
+On issue **#18** (the `ladder-kick` issue), from the repository owner account, post a new comment whose whole body is:
+
+```
+kodex
+```
+
+That starts one `kodex-cc-ladder` run on the same path as the schedule, including the session skips. It does not change the saved rung. The run waits behind any kodex job already in progress. Editing an existing comment does not start a run. Any other comment skips the job: no secret is used and no broker call is made. `kick`, `reset`, `cancel-dup`, `tqqq-reset`, and `soxl-rebuild` do not start this job, and `kodex` does not start those jobs.
+
+A Korean market holiday, including the December 31 year-end close, prints `skip: market holiday` and does not call the broker. Weekends do the same. A weekday run before 09:00 KST prints `skip: before 09:00` and does not call the order endpoints. A run that would buy at or after 15:20 KST prints `skip: after 15:20` and does not send that buy. If NH answers `rsp_cd` 23962, the run prints `skip: KRX closed` and exits successfully. Other broker rejects still fail.
 
 Orders stay off until the repository variable `KODEX_CC_LIVE` is exactly `on`. While it is unset or any other value, the run still reads the account and, during the regular session, prints the buy it would send. It does not call the order endpoints. A dry run looks like this:
 
