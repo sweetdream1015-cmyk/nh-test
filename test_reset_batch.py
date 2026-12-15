@@ -341,6 +341,77 @@ def test_three_resets():
     assert "saved" not in world or world["saved"]["reset_done"]["17"] == _TODAY
 
 
+def test_done_ticker_reopens_when_a_fill_steps_the_anchor():
+    """A fill after the ticker is marked done still sends the stepped book.
+
+    This is the 2026-12-15 KORU pass: BUY 1@6 filled, the anchor moved to
+    6.6/5.5, and the done mark would otherwise skip SELL 1@6.6 and BUY 1@5.
+    The same book with no fill stays done and sends nothing.
+    """
+    os.environ["LIVE_TRADING"] = "on"
+    os.environ["LIVE_TICKERS"] = "NAIL,KORU,SOXL"
+    os.environ.pop("ORDER_TYPE", None)
+    moment = datetime(2026, 12, 15, 10, 30, tzinfo=bot.KST)
+    today = "20261215"
+    used = [0, -1, -2, -3, -5, -6, -7, -8]
+    key = "f6" * 32
+
+    def _book():
+        state = bot._fresh_state()
+        state["tickers"]["NAIL"] = _pair("NAIL", 30, 26)
+        state["tickers"]["KORU"] = _pair("KORU", 7.2, 6, used)
+        state["tickers"]["SOXL"] = _pair("SOXL", 36, 30)
+        state["reset_done"] = {"09": "", "17": ""}
+        for name in ("NAIL", "KORU", "SOXL"):
+            bot._mark_slot_done(state, "09", name, today)
+        return bot._clean_state(state)
+
+    opens = [
+        {"ticker": "KORU", "side": "sell", "price": 7.2, "qty": 1, "orr_no": 11},
+        {"ticker": "KORU", "side": "sell", "price": 7.9, "qty": 1, "orr_no": 12},
+        {"ticker": "KORU", "side": "buy", "price": 5.5, "qty": 1, "orr_no": 13},
+        {"ticker": "KORU", "side": "buy", "price": 4.2, "qty": 100, "orr_no": 14},
+        {"ticker": "SOXL", "side": "buy", "price": 18.7, "qty": 400, "orr_no": 15},
+    ]
+    fill = {
+        "ticker": "KORU",
+        "side": "buy",
+        "price": 6,
+        "idx": _level("KORU", 6),
+        "filled_qty": 1,
+        "cancelled_qty": 0,
+        "key": key,
+    }
+    code, out, world = _run(_book(), opens, {}, when=moment, fills=[fill])
+    assert code == 0, out
+    assert "order type 63" in out
+    assert "KORU skip done" not in out
+    assert "NAIL skip done" in out
+    assert "SOXL skip done" in out
+    assert world["placed"] == [
+        ("KORU", "sell", 6.6, 1),
+        ("KORU", "sell", 7.2, 1),
+        ("KORU", "buy", 5.5, 1),
+        ("KORU", "buy", 5, 1),
+    ]
+    assert sorted(price for _ticker, price, _no in world["cancelled"]) == [5.5, 7.2, 7.9]
+    assert world["exceptions"] == []
+    assert "ERROR" not in out
+    assert world["saved"]["tickers"]["KORU"]["sell"] == _level("KORU", 6.6)
+    assert world["saved"]["tickers"]["KORU"]["buy"] == _level("KORU", 5.5)
+    assert world["saved"]["reset_tickers"]["09"]["KORU"] == today
+    assert key in world["saved"]["handled"]
+
+    code, out, world = _run(_book(), opens, {}, when=moment, fills=[])
+    assert code == 0, out
+    assert "KORU skip done" in out
+    assert world["placed"] == []
+    assert world["cancelled"] == []
+    assert world["exceptions"] == []
+    assert world["saved"]["tickers"]["KORU"]["sell"] == _level("KORU", 7.2)
+    assert world["saved"]["tickers"]["KORU"]["buy"] == _level("KORU", 6)
+
+
 def test_deferred_not_cancelled_and_exception_survives():
     os.environ["LIVE_TRADING"] = "on"
     os.environ["LIVE_TICKERS"] = "NAIL,KORU,SOXL"
@@ -3384,6 +3455,7 @@ def main():
         test_exception_reject_does_not_stop_other_tickers()
         test_koru_exception_buy_100_at_4_2()
         test_three_resets()
+        test_done_ticker_reopens_when_a_fill_steps_the_anchor()
         test_evening_followup_chain_places_exception_with_nail()
         test_exception_not_duplicated_when_open_filled_or_resting()
         test_followup_guard_and_loop_limit()

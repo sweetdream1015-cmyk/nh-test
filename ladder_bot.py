@@ -81,7 +81,13 @@ Other tickers' ladders are left alone.
 Adjust may send orders in the same US and KST sessions as intraday.
 Reset applies an unhandled confirmed fill at the current anchor before
 it restores the book, so a fill during a pre-reset guard is not quoted
-again after the wipe.
+again after the wipe. A fill that arrives after that ticker was already
+marked done for the slot reopens the ticker and sends the stepped book.
+Intraday does the same when the saved anchor is already one step ahead
+of the open book: it places the rungs the step never sent, and only
+when the rung that left the previous book has a confirmed fill. A rung
+that vanished with no fill stays in review. The match uses the order
+limit (fc_orr_uit_pr), not the execution price (cns_pr).
 Inquiry plus, when live and allowed, limit buy, limit sell, and full cancel.
 The modify endpoint is never called. Prints counts, OK/ERROR codes, and
 on a broker reject the ticker, side, price, and redacted rsp_cd/rsp_msg.
@@ -2614,6 +2620,156 @@ def _confirmed_fills(ticker, missing, fills, handled, state=None):
     return found
 
 
+def _anchors_moved(stored, pair):
+    return stored.get("sell") != pair.get("sell") or stored.get("buy") != pair.get("buy")
+
+
+def _clear_slot_done(state, slot, ticker, today):
+    """Drop the done mark so a stepped book is sent in this slot.
+
+    A later pass of the same reset can see a fill after the ticker was
+    marked done. Leaving the mark skips the new rungs and still saves
+    the stepped anchor.
+    """
+    if slot not in ("09", "17") or ticker not in ("NAIL", "KORU", "SOXL"):
+        return
+    raw = state.get("reset_tickers")
+    if isinstance(raw, dict):
+        slot_map = raw.get(slot)
+        if isinstance(slot_map, dict) and slot_map.get(ticker) == today:
+            slot_map.pop(ticker, None)
+    marker = _done_marker(slot, ticker, today)
+    state["handled"] = [key for key in state.get("handled", []) if key != marker]
+
+
+def _pair_match(left, right):
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    if left.get("sell") != right.get("sell") or left.get("buy") != right.get("buy"):
+        return False
+    return set(left.get("double_used") or []) == set(right.get("double_used") or [])
+
+
+def _replay_side(ticker, pair, side, steps):
+    current = {
+        "sell": pair["sell"],
+        "buy": pair["buy"],
+        "double_used": list(pair.get("double_used") or []),
+    }
+    for _ in range(steps):
+        nxt = _step_buy(ticker, current) if side == "buy" else _step_sell(ticker, current)
+        if nxt is None:
+            return None
+        current = nxt
+    return current
+
+
+def _priors_for_step(ticker, stored, side, steps):
+    """Earlier pairs whose `steps` on `side` land on `stored`.
+
+    A buy step may append that buy index to double_used. Each candidate
+    tries one subset of those indexes already present on the saved pair.
+    """
+    if side == "buy":
+        sell = stored["sell"] + steps
+        buy = stored["buy"] + steps
+        maybe = []
+        cursor = buy
+        for _ in range(steps):
+            maybe.append(cursor)
+            cursor -= 1
+    else:
+        sell = stored["sell"] - steps
+        buy = stored["buy"] - steps
+        maybe = []
+    if not _valid_pair(ticker, sell, buy):
+        return
+    base = list(stored.get("double_used") or [])
+    for mask in range(1 << len(maybe)):
+        used = list(base)
+        dropped = True
+        for bit, index in enumerate(maybe):
+            if mask & (1 << bit) == 0:
+                continue
+            if index not in used:
+                dropped = False
+                break
+            used.remove(index)
+        if not dropped:
+            continue
+        prior = {"sell": sell, "buy": buy, "double_used": used}
+        replay = _replay_side(ticker, prior, side, steps)
+        if replay is not None and _pair_match(replay, stored):
+            yield prior
+
+
+def _level_ok(index):
+    return isinstance(index, int) and not isinstance(index, bool)
+
+
+def _placed_after_step(ticker, stored, orders, recent_levels, fills, handled, state, mult):
+    """Rungs to send when the anchor already stepped and the fill is real.
+
+    The open book is still the previous pair, minus the filled rungs, and
+    the saved anchor is the pair those fills step to. Reset can save that
+    anchor and then skip the ticker because the slot was already done.
+    None means this is not that case, including a rung that vanished
+    without a fill. The caller still places only levels that are not open.
+    """
+    desired = _desired(
+        ticker, stored["sell"], stored["buy"], mult, stored.get("double_used") or []
+    )
+    if not desired:
+        return None
+    desired_levels = {(item["side"], item["idx"]) for item in desired}
+    visible = set()
+    for order in orders or []:
+        if not isinstance(order, dict):
+            continue
+        side = order.get("side")
+        index = order.get("idx")
+        if side in ("buy", "sell") and _level_ok(index):
+            visible.add((side, index))
+    for side, index in recent_levels or ():
+        if side in ("buy", "sell") and _level_ok(index):
+            visible.add((side, index))
+    for side in ("buy", "sell"):
+        for steps in (1, 2):
+            for prior in _priors_for_step(ticker, stored, side, steps):
+                core = (
+                    ("sell", prior["sell"]),
+                    ("sell", prior["sell"] + 1),
+                    ("buy", prior["buy"]),
+                    ("buy", prior["buy"] - 1),
+                )
+                core_set = set(core)
+                if side == "buy":
+                    gone = {("buy", prior["buy"] - offset) for offset in range(steps)}
+                else:
+                    gone = {("sell", prior["sell"] + offset) for offset in range(steps)}
+                if visible & gone:
+                    continue
+                if (core_set - gone) - visible:
+                    continue
+                if not visible <= (core_set | desired_levels):
+                    continue
+                missing = [
+                    {"side": item_side, "idx": index}
+                    for item_side, index in core
+                    if (item_side, index) in gone
+                ]
+                found = _confirmed_fills(ticker, missing, fills, handled, state)
+                if not found:
+                    continue
+                sell_missing = [item["idx"] for item in missing if item["side"] == "sell"]
+                buy_missing = [item["idx"] for item in missing if item["side"] == "buy"]
+                stepped = _step_plan(ticker, prior, sell_missing, buy_missing, mult)
+                if stepped is None or not _pair_match(stepped[0], stored):
+                    continue
+                return stored, desired, found
+    return None
+
+
 def _remember(state, keys):
     handled = [key for key in state.get("handled", []) if isinstance(key, str)]
     for key in keys:
@@ -3921,6 +4077,11 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
             pair = _anchor_fill_step(
                 ticker, stored, fills, set(working["handled"]), mult, working
             )
+            # The follow-up pass can confirm a fill after this ticker was
+            # marked done. Clear the mark before the batch, or the stepped
+            # anchor is saved and the new rungs are never sent.
+            if slot and _anchors_moved(stored, pair):
+                _clear_slot_done(working, slot, ticker, today)
             place = _desired(
                 ticker, pair["sell"], pair["buy"], mult, pair["double_used"]
             ) or []
@@ -3943,13 +4104,12 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
         else:
             missing = _core_missing(stored, covered_orders)
             if missing:
+                handled_keys = set(working["handled"])
                 found = _confirmed_fills(
-                    ticker, missing, fills, set(working["handled"]), working
+                    ticker, missing, fills, handled_keys, working
                 )
-                if found is None:
-                    review = True
-                    review_note = _review_note("unconfirmed-fill", missing, mine, ticker)
-                else:
+                follow = None
+                if found is not None:
                     sell_missing = [
                         item["idx"] for item in missing if item["side"] == "sell"
                     ]
@@ -3963,23 +4123,41 @@ def run(mode, event, now_kst, now_et, opens, fills, state, actions):
                         review = True
                         review_note = _review_note("step", missing, mine, ticker)
                     else:
-                        new_pair, desired = stepped
-                        inquiry_levels = {
-                            (order["side"], order["idx"]) for order in buys + sells
-                        }
-                        open_levels = inquiry_levels | recent_levels
-                        place = []
-                        for item in desired:
-                            level = (item["side"], item["idx"])
-                            if level not in open_levels:
-                                place.append(item)
-                                continue
-                            if level in recent_levels and level not in inquiry_levels:
-                                _log_resting(
-                                    ticker, item["side"], item["price"], item["qty"]
-                                )
-                        indexes = new_pair
-                        remember = [item["key"] for item in found]
+                        follow = (stepped[0], stepped[1], found)
+                else:
+                    follow = _placed_after_step(
+                        ticker,
+                        stored,
+                        buys + sells,
+                        recent_levels,
+                        fills,
+                        handled_keys,
+                        working,
+                        mult,
+                    )
+                    if follow is None:
+                        review = True
+                        review_note = _review_note(
+                            "unconfirmed-fill", missing, mine, ticker
+                        )
+                if follow is not None:
+                    new_pair, desired, found_rows = follow
+                    inquiry_levels = {
+                        (order["side"], order["idx"]) for order in buys + sells
+                    }
+                    open_levels = inquiry_levels | recent_levels
+                    place = []
+                    for item in desired:
+                        level = (item["side"], item["idx"])
+                        if level not in open_levels:
+                            place.append(item)
+                            continue
+                        if level in recent_levels and level not in inquiry_levels:
+                            _log_resting(
+                                ticker, item["side"], item["price"], item["qty"]
+                            )
+                    indexes = new_pair
+                    remember = [item["key"] for item in found_rows]
         if not review and mode == "reset" and indexes is not None:
             working["tickers"][ticker] = indexes
         plans.append(
