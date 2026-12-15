@@ -997,6 +997,105 @@ def test_koru_buy_fill_steps_below_7_2():
     ]
 
 
+def test_koru_stepped_anchor_places_unsent_rungs():
+    """2026-12-15: reset saved the stepped KORU anchor and did not send it.
+
+    The day reset placed BUY 1@6, then that buy filled at the broker.
+    The same run's later pass confirmed the fill, moved the anchor from
+    7.2/6 to 6.6/5.5, and skipped the new rungs because KORU was already
+    marked done. The kicks then looked for fills of 6.6 and 5, which were
+    never orders. A confirmed fill of the buy at 6 is what authorizes
+    SELL 1@6.6 and BUY 1@5. 5 is already in double_used, so the buy is 1,
+    not the first-buy size of 2. No fill, a cancel, or the 5.89 execution
+    price with no limit match stays in review and sends nothing.
+    """
+    _restore_guards()
+    os.environ["LIVE_TRADING"] = "on"
+    os.environ["LIVE_TICKERS"] = "NAIL,KORU,SOXL"
+    moment = _kst(2026, 12, 15, 10, 26)
+    used = [0, -1, -2, -3, -5, -6, -7, -8]
+    key = "f6" * 32
+
+    def _state():
+        state = bot._fresh_state()
+        state["tickers"]["NAIL"] = {
+            "sell": _idx("NAIL", 30),
+            "buy": _idx("NAIL", 26),
+            "double_used": [],
+        }
+        state["tickers"]["KORU"] = {
+            "sell": _idx("KORU", 6.6),
+            "buy": _idx("KORU", 5.5),
+            "double_used": list(used),
+        }
+        state["tickers"]["SOXL"] = {
+            "sell": _idx("SOXL", 36),
+            "buy": _idx("SOXL", 30),
+            "double_used": [],
+        }
+        state["reset_done"] = {"09": "20261215", "17": "20261214"}
+        state["reset_tickers"] = {
+            "09": {"NAIL": "20261215", "KORU": "20261215", "SOXL": "20261215"},
+            "17": {},
+        }
+        return bot._clean_state(state)
+
+    opens = [
+        {"ticker": "NAIL", "side": "sell", "price": 30, "qty": 10},
+        {"ticker": "NAIL", "side": "sell", "price": 33, "qty": 10},
+        {"ticker": "NAIL", "side": "buy", "price": 26, "qty": 10},
+        {"ticker": "NAIL", "side": "buy", "price": 24, "qty": 10},
+        {"ticker": "KORU", "side": "sell", "price": 7.2, "qty": 1},
+        {"ticker": "KORU", "side": "sell", "price": 7.9, "qty": 1},
+        {"ticker": "KORU", "side": "buy", "price": 5.5, "qty": 1},
+        {"ticker": "KORU", "side": "buy", "price": 4.2, "qty": 100},
+        {"ticker": "SOXL", "side": "sell", "price": 36, "qty": 20},
+        {"ticker": "SOXL", "side": "sell", "price": 39, "qty": 20},
+        {"ticker": "SOXL", "side": "buy", "price": 30, "qty": 20},
+        {"ticker": "SOXL", "side": "buy", "price": 28, "qty": 20},
+        {"ticker": "SOXL", "side": "buy", "price": 18.7, "qty": 400},
+    ]
+    code, out, world = _run_tracking(
+        moment, _state(), opens, [_fill("KORU", "buy", 6, key, 1)]
+    )
+    assert code == 0, out
+    assert "order type 63" in out
+    assert world["placed"] == [("KORU", "sell", 6.6, 1), ("KORU", "buy", 5, 1)]
+    assert world["cancelled"] == []
+    assert world["exceptions"] == []
+    assert "NEEDS_REVIEW KORU" not in out
+    assert "NEEDS_REVIEW NAIL" not in out
+    assert "NEEDS_REVIEW SOXL" not in out
+    assert "ERROR" not in out
+    saved = world["saved"]["tickers"]["KORU"]
+    assert saved["sell"] == _idx("KORU", 6.6)
+    assert saved["buy"] == _idx("KORU", 5.5)
+    assert saved["double_used"] == used
+    assert key in world["saved"]["handled"]
+    assert world["saved"]["tickers"]["NAIL"]["sell"] == _idx("NAIL", 30)
+    assert world["saved"]["tickers"]["SOXL"]["sell"] == _idx("SOXL", 36)
+
+    blocked = []
+    cancelled = _fill("KORU", "buy", 6, key, 1)
+    cancelled["cancelled_qty"] = 1
+    blocked.append(("no fill", _state(), []))
+    blocked.append(("cancelled", _state(), [cancelled]))
+    blocked.append(("execution price", _state(), [_fill("KORU", "buy", 5.89, "e8" * 32, 1)]))
+    handled = _state()
+    handled["handled"] = list(handled["handled"]) + [key]
+    blocked.append(("already handled", handled, [_fill("KORU", "buy", 6, key, 1)]))
+    for label, state, fills in blocked:
+        code, out, world = _run_tracking(moment, state, opens, fills)
+        assert code == 0, (label, out)
+        assert world["placed"] == [], (label, out)
+        assert world["cancelled"] == []
+        assert world["exceptions"] == []
+        assert "NEEDS_REVIEW KORU" in out, label
+        assert "unconfirmed-fill" in out, label
+        assert world["saved"]["tickers"]["KORU"]["sell"] == _idx("KORU", 6.6)
+        assert world["saved"]["tickers"]["KORU"]["buy"] == _idx("KORU", 5.5)
+
+
 def test_day_session_partial_does_not_advance():
     _restore_guards()
     os.environ["LIVE_TRADING"] = "on"
@@ -3389,6 +3488,7 @@ def main():
         test_day_session_fill_followup()
         test_day_session_quantities()
         test_koru_buy_fill_steps_below_7_2()
+        test_koru_stepped_anchor_places_unsent_rungs()
         test_day_session_partial_does_not_advance()
         test_day_session_crons()
         test_weekend_guard_follows_us_session()
