@@ -145,11 +145,14 @@ def _sell_shares(cfg):
 
 
 _CFG = {
-    # 22 is 20 (2x). At or below 20 is 40 (4x). Above 22 stays 10.
+    # Sells and ordinary buys are 20. Exactly 22 is 20 as well: that
+    # first buy used to be 2x the old base of 10, and it is not doubled
+    # again. At or below 20 the first buy stays 40. double_used brings
+    # a used rung back to base, which is now 20.
     "NAIL": {
         "ladder": _LADDER,
-        "base": 10,
-        "buy_qty": _buy_qty(10, 22, at_threshold=20, low_at=20, low_qty=40),
+        "base": 20,
+        "buy_qty": _buy_qty(20, 22, at_threshold=20, low_at=20, low_qty=40),
     },
     # First buy at 6 or below is 2. 6.6 and above stay 1, used or not.
     "KORU": {"ladder": _LADDER, "base": 1, "buy_qty": _buy_qty(1, 6)},
