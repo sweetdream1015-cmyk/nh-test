@@ -39,6 +39,10 @@ reset premarket
 
 If the scheduled reset never starts, the next `ladder-intraday` run after the slot opens places that same reset when the ladder book is empty. It does not cancel orders that are already open.
 
+## NAIL share counts
+
+NAIL sells 20 shares on every rung. Buys above 20, including the first buy at 22, are 20 shares. The first buy at 20, and at any rung below 20, stays 40 shares. After that 40-share buy fills, the rung is stored in `double_used` and later buys there are 20. The anchor is a pair of rung indexes. Changing the share count does not move those indexes, and a saved `double_used` list is left as written. Reset still cancels the open NAIL ladder orders and places the two sells and two buys for the saved anchor.
+
 ## Rebuild SOXL at 20 shares
 
 SOXL ladder buys and sells are 20 shares. The standing sell of 150 at 75 is retired: reset and intraday do not place it, and soxl-rebuild cancels an open one. The standing buy of 400 at 18.7 (`soxl-buy-400-18-7-v2`) is placed by reset only, again after each reset until 400 shares have filled. An open match is kept. Intraday, adjust, cancel-dup, and soxl-rebuild leave it alone. The previous id `soxl-buy-400-18-7` does not block it. Ladder shares from sell 36 are 475 minus 100 base minus 120 exception, which is 255. At 20 shares a rung that book ends at 103 for the last 15 shares.

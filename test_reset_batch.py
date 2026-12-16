@@ -153,10 +153,10 @@ def test_pairs_and_limits():
     assert _level("NAIL", 33) == 14
     assert _level("NAIL", 28) == 12
     assert _orders("NAIL", 33, 28) == [
-        ("sell", 33, 10),
-        ("sell", 36, 10),
-        ("buy", 28, 10),
-        ("buy", 26, 10),
+        ("sell", 33, 20),
+        ("sell", 36, 20),
+        ("buy", 28, 20),
+        ("buy", 26, 20),
     ]
     assert _orders("KORU", 13.5, 11.3) == [
         ("sell", 13.5, 1),
@@ -780,14 +780,14 @@ def test_reset_low_rung_sizes():
     assert bot._buy_computed("KORU", _level("KORU", 6.6), []) == 1
     assert bot._buy_computed("KORU", _level("KORU", 6.0), []) == 2
     assert bot._buy_computed("KORU", _level("KORU", 6.0), [_level("KORU", 6.0)]) == 1
-    assert bot._buy_computed("NAIL", _level("NAIL", 24), []) == 10
+    assert bot._buy_computed("NAIL", _level("NAIL", 24), []) == 20
     assert bot._buy_computed("NAIL", _level("NAIL", 22), []) == 20
     assert bot._buy_computed("NAIL", _level("NAIL", 20), []) == 40
     assert bot._buy_computed("NAIL", _level("NAIL", 18), []) == 40
     assert bot._buy_computed("NAIL", _level("NAIL", 16.5), []) == 40
-    assert bot._buy_computed("NAIL", _level("NAIL", 30), []) == 10
-    assert bot._buy_computed("NAIL", _level("NAIL", 22), [_level("NAIL", 22)]) == 10
-    assert bot._buy_computed("NAIL", _level("NAIL", 20), [_level("NAIL", 20)]) == 10
+    assert bot._buy_computed("NAIL", _level("NAIL", 30), []) == 20
+    assert bot._buy_computed("NAIL", _level("NAIL", 22), [_level("NAIL", 22)]) == 20
+    assert bot._buy_computed("NAIL", _level("NAIL", 20), [_level("NAIL", 20)]) == 20
 
     cases = [
         (
@@ -832,10 +832,10 @@ def test_reset_low_rung_sizes():
             30,
             [],
             [
-                ("sell", 36, 10),
-                ("sell", 39, 10),
-                ("buy", 30, 10),
-                ("buy", 28, 10),
+                ("sell", 36, 20),
+                ("sell", 39, 20),
+                ("buy", 30, 20),
+                ("buy", 28, 20),
             ],
         ),
         (
@@ -844,8 +844,8 @@ def test_reset_low_rung_sizes():
             22,
             [],
             [
-                ("sell", 26, 10),
-                ("sell", 28, 10),
+                ("sell", 26, 20),
+                ("sell", 28, 20),
                 ("buy", 22, 20),
                 ("buy", 20, 40),
             ],
@@ -856,10 +856,10 @@ def test_reset_low_rung_sizes():
             22,
             [_level("NAIL", 20)],
             [
-                ("sell", 26, 10),
-                ("sell", 28, 10),
+                ("sell", 26, 20),
+                ("sell", 28, 20),
                 ("buy", 22, 20),
-                ("buy", 20, 10),
+                ("buy", 20, 20),
             ],
         ),
     ]
@@ -908,7 +908,7 @@ def test_soxl_sell_qty_and_buy_rules():
     assert cfg["base"] == 20
     assert cfg["sell_qty"] == 20
     assert ladders._sell_shares(cfg) == 20
-    assert ladders._sell_shares(ladders._CFG["NAIL"]) == 10
+    assert ladders._sell_shares(ladders._CFG["NAIL"]) == 20
     assert ladders._sell_shares(ladders._CFG["KORU"]) == 1
     assert "sell_qty" not in ladders._CFG["NAIL"]
     assert "sell_qty" not in ladders._CFG["KORU"]
@@ -947,8 +947,8 @@ def test_soxl_sell_qty_and_buy_rules():
         1.0,
     )
     assert [(item["side"], item["price"], item["qty"]) for item in nail_added] == [
-        ("buy", 24, 10),
-        ("sell", 30, 10),
+        ("buy", 24, 20),
+        ("sell", 30, 20),
     ]
     koru_added = bot.intraday_adds(
         "KORU",
@@ -1016,10 +1016,10 @@ def test_soxl_sell_qty_and_buy_rules():
         "NAIL",
         _book(
             [
-                ("sell", 33, 10),
-                ("sell", 36, 10),
-                ("buy", 28, 10),
-                ("buy", 26, 10),
+                ("sell", 33, 20),
+                ("sell", 36, 20),
+                ("buy", 28, 20),
+                ("buy", 26, 20),
             ]
         ),
     )["ok"]
@@ -1027,8 +1027,8 @@ def test_soxl_sell_qty_and_buy_rules():
         "NAIL",
         _book(
             [
-                ("sell", 26, 10),
-                ("sell", 28, 10),
+                ("sell", 26, 20),
+                ("sell", 28, 20),
                 ("buy", 22, 20),
                 ("buy", 20, 40),
             ]
@@ -1104,14 +1104,14 @@ def test_shared_ladder():
         assert bot._buy_computed("KORU", koru_idx, []) == (2 if price <= 6 else 1)
         assert bot._buy_computed("KORU", koru_idx, [koru_idx]) == 1
         assert bot._buy_computed("NAIL", nail_idx, []) == 40
-        assert bot._buy_computed("NAIL", nail_idx, [nail_idx]) == 10
+        assert bot._buy_computed("NAIL", nail_idx, [nail_idx]) == 20
         assert bot._buy_computed("SOXL", soxl_idx, []) == 20
         assert bot._buy_computed("SOXL", soxl_idx, [soxl_idx]) == 20
 
     low_nail = bot._desired("NAIL", _level("NAIL", 11.3), _level("NAIL", 9.4), 1.0)
     assert [(item["side"], item["price"], item["qty"]) for item in low_nail] == [
-        ("sell", 11.3, 10),
-        ("sell", 12.5, 10),
+        ("sell", 11.3, 20),
+        ("sell", 12.5, 20),
         ("buy", 9.4, 40),
         ("buy", 8.6, 40),
     ]
@@ -1144,7 +1144,7 @@ def test_shared_ladder():
     )
     assert [(item["side"], item["price"], item["qty"]) for item in nail_down] == [
         ("buy", 8.6, 40),
-        ("sell", 10.3, 10),
+        ("sell", 10.3, 20),
     ]
     high = bot._desired("SOXL", _level("SOXL", 220), _level("SOXL", 200), 1.0)
     assert [(item["side"], item["price"], item["qty"]) for item in high] == [
@@ -1155,10 +1155,10 @@ def test_shared_ladder():
     ]
     high_nail = bot._desired("NAIL", _level("NAIL", 220), _level("NAIL", 200), 1.0)
     assert [(item["side"], item["price"], item["qty"]) for item in high_nail] == [
-        ("sell", 220, 10),
-        ("sell", 240, 10),
-        ("buy", 200, 10),
-        ("buy", 180, 10),
+        ("sell", 220, 20),
+        ("sell", 240, 20),
+        ("buy", 200, 20),
+        ("buy", 180, 20),
     ]
 
     at_low = bot._desired("KORU", _level("KORU", 8.6), _level("KORU", 7.2), 1.0, [])
@@ -1307,8 +1307,8 @@ def test_shared_ladder():
         "NAIL",
         _book(
             [
-                ("sell", 9.4, 10),
-                ("sell", 10.3, 10),
+                ("sell", 9.4, 20),
+                ("sell", 10.3, 20),
                 ("buy", 8.6, 40),
                 ("buy", 7.9, 40),
             ]
@@ -2023,14 +2023,14 @@ def test_saved_anchor_buy_sizes():
         ("buy", 6.6, 1),
     ]
     assert _rows("NAIL", 39, 33, []) == [
-        ("sell", 39, 10),
-        ("sell", 42, 10),
-        ("buy", 33, 10),
-        ("buy", 30, 10),
+        ("sell", 39, 20),
+        ("sell", 42, 20),
+        ("buy", 33, 20),
+        ("buy", 30, 20),
     ]
     assert _rows("NAIL", 26, 22, []) == [
-        ("sell", 26, 10),
-        ("sell", 28, 10),
+        ("sell", 26, 20),
+        ("sell", 28, 20),
         ("buy", 22, 20),
         ("buy", 20, 40),
     ]
@@ -2103,6 +2103,113 @@ def test_saved_anchor_buy_sizes():
         assert kept["sell"] == _level(ticker, sell)
         assert kept["buy"] == _level(ticker, buy)
         assert kept["double_used"] == list(used)
+
+
+def test_nail_live_anchor_reset_uses_twenty_except_first_buy_at_20():
+    """Saved NAIL anchor sell 26 / buy 22, double_used empty.
+
+    Holdings are not an input: the anchor indexes name rungs, not share
+    counts. Reset cancels the open ladder, including a sell above the
+    pair, and places sells of 20 at 26 and 28, a buy of 20 at 22, and
+    the first buy of 40 at 20. The saved indexes stay 11 and 9. A
+    double_used mark on 20 makes that buy 20. KORU and SOXL sizes at
+    the anchors saved beside this book stay 1 and 20.
+    """
+    assert ladders._CFG["NAIL"]["base"] == 20
+    assert ladders._sell_shares(ladders._CFG["NAIL"]) == 20
+    assert "sell_qty" not in ladders._CFG["NAIL"]
+    assert bot._buy_computed("NAIL", _level("NAIL", 30), []) == 20
+    assert bot._buy_computed("NAIL", _level("NAIL", 24), []) == 20
+    assert bot._buy_computed("NAIL", _level("NAIL", 22), []) == 20
+    assert bot._buy_computed("NAIL", _level("NAIL", 22), [_level("NAIL", 22)]) == 20
+    assert bot._buy_computed("NAIL", _level("NAIL", 20), []) == 40
+    assert bot._buy_computed("NAIL", _level("NAIL", 20), [_level("NAIL", 20)]) == 20
+    assert bot._buy_computed("NAIL", _level("NAIL", 18), []) == 40
+    assert bot._HARD_MAX["NAIL"] == 40
+
+    nail = _pair("NAIL", 26, 22)
+    assert nail == {"sell": 11, "buy": 9, "double_used": []}
+    fresh = [
+        ("sell", 26, 20),
+        ("sell", 28, 20),
+        ("buy", 22, 20),
+        ("buy", 20, 40),
+    ]
+    assert _orders("NAIL", 26, 22) == fresh
+    used = bot._desired("NAIL", 11, 9, 1.0, [_level("NAIL", 20)])
+    assert [(item["side"], item["price"], item["qty"]) for item in used] == [
+        ("sell", 26, 20),
+        ("sell", 28, 20),
+        ("buy", 22, 20),
+        ("buy", 20, 20),
+    ]
+    assert ladders.plan("NAIL", _book(fresh))["ok"]
+    stale = ladders.plan(
+        "NAIL",
+        _book(
+            [
+                ("sell", 26, 10),
+                ("sell", 28, 10),
+                ("buy", 22, 20),
+                ("buy", 20, 40),
+            ]
+        ),
+    )
+    assert stale["ok"] is False
+    assert stale["would_place"] == 2
+    assert stale["would_cancel"] == 2
+
+    koru_used = [0, -1, -2, -3, -5, -6, -7, -8]
+    koru = bot._desired("KORU", -4, -6, 1.0, koru_used)
+    assert [(item["side"], item["price"], item["qty"]) for item in koru] == [
+        ("sell", 6.6, 1),
+        ("sell", 7.2, 1),
+        ("buy", 5.5, 1),
+        ("buy", 5.0, 1),
+    ]
+    soxl = bot._desired("SOXL", 16, 14, 1.0, list(range(13, 24)))
+    assert [(item["side"], item["price"], item["qty"]) for item in soxl] == [
+        ("sell", 39, 20),
+        ("sell", 42, 20),
+        ("buy", 33, 20),
+        ("buy", 30, 20),
+    ]
+
+    os.environ["LIVE_TRADING"] = "on"
+    os.environ["LIVE_TICKERS"] = "NAIL"
+    state = bot._clean_state(
+        {
+            "version": 2,
+            "tickers": {"NAIL": nail},
+            "handled": [],
+            "exception_filled": True,
+            "exception_id": bot._EXCEPTION_ID,
+            "reset_done": {"09": "", "17": ""},
+        }
+    )
+    opens = [
+        {"ticker": "NAIL", "side": "buy", "price": 20, "qty": 40, "orr_no": 1},
+        {"ticker": "NAIL", "side": "buy", "price": 22, "qty": 20, "orr_no": 2},
+        {"ticker": "NAIL", "side": "sell", "price": 26, "qty": 10, "orr_no": 3},
+        {"ticker": "NAIL", "side": "sell", "price": 28, "qty": 10, "orr_no": 4},
+        {"ticker": "NAIL", "side": "sell", "price": 30, "qty": 10, "orr_no": 5},
+    ]
+    code, out, world = _run(state, opens, {})
+    assert code == 0, out
+    assert world["placed"] == [("NAIL", side, price, qty) for side, price, qty in fresh]
+    assert sorted(world["cancelled"]) == [
+        ("NAIL", 20, 1),
+        ("NAIL", 22, 2),
+        ("NAIL", 26, 3),
+        ("NAIL", 28, 4),
+        ("NAIL", 30, 5),
+    ]
+    assert world["exceptions"] == []
+    kept = world["saved"]["tickers"]["NAIL"]
+    assert kept["sell"] == 11
+    assert kept["buy"] == 9
+    assert kept["double_used"] == []
+    assert "NEEDS_REVIEW NAIL" not in out
 
 
 def test_unexpected_stop_names_reason_not_book():
@@ -3398,10 +3505,10 @@ def test_pass_logs_orders_opens_and_anchors():
     ]
     code, out, _world = _run(state, opens, {})
     assert code == 0, out
-    assert "ORDER NAIL SELL 33 qty 10 skipped" in out
-    assert "ORDER NAIL SELL 36 qty 10 skipped" in out
-    assert "ORDER NAIL BUY 28 qty 10 skipped" in out
-    assert "ORDER NAIL BUY 26 qty 10 skipped" in out
+    assert "ORDER NAIL SELL 33 qty 20 skipped" in out
+    assert "ORDER NAIL SELL 36 qty 20 skipped" in out
+    assert "ORDER NAIL BUY 28 qty 20 skipped" in out
+    assert "ORDER NAIL BUY 26 qty 20 skipped" in out
     assert "OPEN NAIL BUY 10@28" in out
     assert "OPEN KORU none" in out
     assert "OPEN SOXL none" in out
@@ -3415,8 +3522,8 @@ def test_pass_logs_orders_opens_and_anchors():
     code, out, world = _run(state, opens, {})
     assert code == 0, out
     assert world["placed"] == _tagged("NAIL", 33, 28)
-    assert "ORDER NAIL SELL 33 qty 10 placed" in out
-    assert "ORDER NAIL BUY 26 qty 10 placed" in out
+    assert "ORDER NAIL SELL 33 qty 20 placed" in out
+    assert "ORDER NAIL BUY 26 qty 20 placed" in out
     assert "OPEN NAIL BUY 10@28" in out
 
     def place(ticker, item, _counter):
@@ -3435,8 +3542,8 @@ def test_pass_logs_orders_opens_and_anchors():
     actions["place"] = place
     code, out, _world = _run(state, opens, world, actions=actions)
     assert code == 1, out
-    assert "ORDER NAIL SELL 33 qty 10 failed rsp_cd E100" in out
-    assert "ORDER NAIL BUY 26 qty 10 skipped" in out
+    assert "ORDER NAIL SELL 33 qty 20 failed rsp_cd E100" in out
+    assert "ORDER NAIL BUY 26 qty 20 skipped" in out
     order_lines = [
         line
         for line in out.splitlines()

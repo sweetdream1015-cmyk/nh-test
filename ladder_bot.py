@@ -68,7 +68,11 @@ under exception_orders. A broker reject of one standing order is logged
 and does not stop the other tickers.
 SOXL ladder buys and sells are 20. There is no doubled first buy.
 KORU buys and sells 1. A first KORU buy at 6 or below is 2, then 1.
-NAIL is unchanged. Saved double_used is kept as written.
+NAIL sells 20. A NAIL buy above 20 is 20, including the first buy at
+22 (that rung used to be 2x a base of 10, and it stays 20). The first
+buy at 20 or below stays 40, then 20 once that rung is in double_used.
+Saved double_used is kept as written. Those indexes name rungs, not
+share counts, so this size change does not move an anchor.
 A manual adjust sets one ticker's sell and buy anchors, or steps that
 ticker once, then cancels only that ticker's ladder orders that do not
 match and places the missing ones. Preview prints those prices and
@@ -623,10 +627,13 @@ def _anchors(ticker, orders):
 
 
 def _in_double_zone(ticker, price):
-    """True where the first buy is above base, so double_used can revert it.
+    """True where a saved double_used mark reverts the buy to base.
 
-    NAIL is 22 and at or below 20. KORU is at or below 6. SOXL has no
-    doubled size, so a saved double_used list does not change its qty.
+    NAIL records 22 and every rung at or below 20. The first buy at 22
+    is already the base of 20, so that mark does not change the share
+    count. The first buy at 20 or below is 40, and the mark brings it
+    back to 20. KORU is at or below 6. SOXL has no doubled size, so a
+    saved double_used list does not change its qty.
     """
     if ticker == "NAIL":
         return price <= 22
@@ -639,8 +646,8 @@ def _buy_computed(ticker, index, double_used):
     """First-buy size, or base once that level is already in double_used.
 
     SOXL is 20 on every rung. KORU is 1, or 2 on the first buy at 6 or
-    below, then 1. NAIL is 20 at 22 and 40 at 20 or below, then 10 once
-    that level is used.
+    below, then 1. NAIL is 20 above 20 and at 22, and 40 at 20 or below,
+    then 20 once that level is used.
     """
     price = ladders._price_at(ticker, index)
     if price is None:

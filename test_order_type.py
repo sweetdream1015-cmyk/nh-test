@@ -632,8 +632,8 @@ def test_day_session_fill_followup():
     os.environ["LIVE_TRADING"] = "on"
     os.environ["LIVE_TICKERS"] = "NAIL,KORU,SOXL"
     expected = [
-        ("NAIL", "sell", 39, 10),
-        ("NAIL", "buy", 30, 10),
+        ("NAIL", "sell", 39, 20),
+        ("NAIL", "buy", 30, 20),
         ("KORU", "sell", 11.3, 1),
         ("KORU", "buy", 9.4, 1),
         ("SOXL", "sell", 86, 20),
@@ -720,7 +720,7 @@ def test_day_session_quantities():
         assert key in world["saved"]["handled"]
         return world
 
-    # First buy at 22 is 2x. The new rung is 22; 24 is already open.
+    # First buy at 22 is 20, the same as the other buys. 24 is already open.
     at_22 = _one(
         "NAIL",
         28,
@@ -735,9 +735,9 @@ def test_day_session_quantities():
         26,
         10,
     )
-    assert at_22["placed"] == [("NAIL", "sell", 26, 10), ("NAIL", "buy", 22, 20)]
+    assert at_22["placed"] == [("NAIL", "sell", 26, 20), ("NAIL", "buy", 22, 20)]
 
-    # Above 22 stays at the base quantity.
+    # Above 22 is the base quantity of 20.
     at_24 = _one(
         "NAIL",
         30,
@@ -752,9 +752,9 @@ def test_day_session_quantities():
         28,
         10,
     )
-    assert at_24["placed"] == [("NAIL", "sell", 28, 10), ("NAIL", "buy", 24, 10)]
+    assert at_24["placed"] == [("NAIL", "sell", 28, 20), ("NAIL", "buy", 24, 20)]
 
-    # First buy at 20 or below is 4x. 20 is not open yet.
+    # First buy at 20 or below is 40. 20 is not open yet.
     at_20 = _one(
         "NAIL",
         26,
@@ -769,7 +769,7 @@ def test_day_session_quantities():
         24,
         10,
     )
-    assert at_20["placed"] == [("NAIL", "sell", 24, 10), ("NAIL", "buy", 20, 40)]
+    assert at_20["placed"] == [("NAIL", "sell", 24, 20), ("NAIL", "buy", 20, 40)]
 
     at_18 = _one(
         "NAIL",
@@ -785,9 +785,9 @@ def test_day_session_quantities():
         22,
         20,
     )
-    assert at_18["placed"] == [("NAIL", "sell", 22, 10), ("NAIL", "buy", 18, 40)]
+    assert at_18["placed"] == [("NAIL", "sell", 22, 20), ("NAIL", "buy", 18, 40)]
 
-    # A level already bought reverts to the base quantity.
+    # A level already bought reverts to the base quantity of 20.
     used_20 = _one(
         "NAIL",
         26,
@@ -802,10 +802,10 @@ def test_day_session_quantities():
         24,
         10,
     )
-    assert used_20["placed"] == [("NAIL", "sell", 24, 10), ("NAIL", "buy", 20, 10)]
+    assert used_20["placed"] == [("NAIL", "sell", 24, 20), ("NAIL", "buy", 20, 20)]
     assert _idx("NAIL", 20) in used_20["saved"]["tickers"]["NAIL"]["double_used"]
 
-    # A level already bought reverts to the base quantity.
+    # A used 22 reverts to base. That is the same 20 as the first buy.
     reverted = _one(
         "NAIL",
         30,
@@ -820,7 +820,7 @@ def test_day_session_quantities():
         26,
         10,
     )
-    assert reverted["placed"] == [("NAIL", "sell", 28, 10), ("NAIL", "buy", 22, 10)]
+    assert reverted["placed"] == [("NAIL", "sell", 28, 20), ("NAIL", "buy", 22, 20)]
     assert _idx("NAIL", 22) in reverted["saved"]["tickers"]["NAIL"]["double_used"]
 
     koru = _one(
@@ -1404,7 +1404,7 @@ def test_dates_cover_previous_trading_day():
     fresh = bot._clean_state(state)
     code, out, world = _run_tracking(monday, fresh, opens, fills)
     assert code == 0, out
-    assert world["placed"] == [("NAIL", "sell", 39, 10), ("NAIL", "buy", 30, 10)]
+    assert world["placed"] == [("NAIL", "sell", 39, 20), ("NAIL", "buy", 30, 20)]
     assert nail_key in world["saved"]["handled"]
     assert world["cancelled"] == []
 
@@ -1671,7 +1671,11 @@ def _recent_buy(moment, price=28, qty=10, orr_no=None, slot="", day=None):
 
 
 def test_lagging_inquiry_does_not_duplicate_recent_place():
-    """The 2026-11-13 NAIL buy 10@28. A late inquiry must not send it again."""
+    """A late inquiry must not send the NAIL buy at 28 again.
+
+    The 2026-11-13 run placed 10 shares. That rung is 20 now. Remembering
+    the order still blocks a second send.
+    """
     _restore_guards()
     os.environ["LIVE_TRADING"] = "on"
     os.environ["LIVE_TICKERS"] = "NAIL"
@@ -1689,14 +1693,14 @@ def test_lagging_inquiry_does_not_duplicate_recent_place():
     )
     assert code == 0, out
     assert "order type 00" in out
-    assert placed == [("NAIL", "buy", 28, 10)], placed
+    assert placed == [("NAIL", "buy", 28, 20)], placed
     assert "NEEDS_REVIEW NAIL" not in out
     remembered = world["saved"]["recent_orders"]
     assert len(remembered) == 1
     assert remembered[0]["ticker"] == "NAIL"
     assert remembered[0]["side"] == "buy"
     assert remembered[0]["price"] == 28
-    assert remembered[0]["qty"] == 10
+    assert remembered[0]["qty"] == 20
     assert remembered[0]["at"] == int(moment.timestamp())
     assert world["saved"]["tickers"]["NAIL"]["double_used"] == used
 
@@ -1720,7 +1724,7 @@ def test_lagging_inquiry_does_not_duplicate_recent_place():
     )
     assert code == 0, out
     assert again == [], (again, out)
-    assert "NAIL resting buy 28 qty 10" in out
+    assert "NAIL resting buy 28 qty 20" in out
     assert "would_place 0" in out or "NAIL would_place 0" in out
     assert world["saved"]["tickers"]["NAIL"]["sell"] == _idx("NAIL", 36)
     assert world["saved"]["tickers"]["NAIL"]["buy"] == _idx("NAIL", 30)
@@ -1752,7 +1756,7 @@ def test_lagging_inquiry_does_not_duplicate_recent_place():
         "intraday", moment, bot._clean_state(expired), opens, fills, _record(late)
     )
     assert code == 0, out
-    assert late == [("NAIL", "buy", 28, 10)], late
+    assert late == [("NAIL", "buy", 28, 20)], late
 
     shown = list(opens) + [
         {"ticker": "NAIL", "side": "buy", "price": 28, "qty": 10, "orr_no": 4328}
@@ -1894,11 +1898,11 @@ def test_reset_keeps_same_slot_recent_orders():
         "reset", moment, bot._clean_state(state), [], [], _record(placed)
     )
     assert code == 0, out
-    assert ("NAIL", "buy", 28, 10) not in placed, placed
-    assert ("NAIL", "sell", 33, 10) in placed
-    assert ("NAIL", "sell", 36, 10) in placed
-    assert ("NAIL", "buy", 26, 10) in placed
-    assert "NAIL resting buy 28 qty 10" in out
+    assert ("NAIL", "buy", 28, 20) not in placed, placed
+    assert ("NAIL", "sell", 33, 20) in placed
+    assert ("NAIL", "sell", 36, 20) in placed
+    assert ("NAIL", "buy", 26, 20) in placed
+    assert "NAIL resting buy 28 qty 20" in out
     assert world["saved"]["tickers"]["NAIL"]["double_used"] == used
     assert any(item.get("orr_no") == 77 for item in world["saved"]["recent_orders"])
 
@@ -1911,7 +1915,7 @@ def test_reset_keeps_same_slot_recent_orders():
         "reset", moment, other, [], [], _record(placed)
     )
     assert code == 0, out
-    assert ("NAIL", "buy", 28, 10) in placed, placed
+    assert ("NAIL", "buy", 28, 20) in placed, placed
     assert world["saved"]["tickers"]["NAIL"]["double_used"] == used
 
     stale = bot._clean_state(state)
@@ -1921,7 +1925,7 @@ def test_reset_keeps_same_slot_recent_orders():
     placed = []
     code, out, _world = _run("reset", moment, stale, [], [], _record(placed))
     assert code == 0, out
-    assert ("NAIL", "buy", 28, 10) in placed, placed
+    assert ("NAIL", "buy", 28, 20) in placed, placed
 
 
 def test_last_wipe_follows_us_eastern_close():
@@ -1962,8 +1966,8 @@ def test_reset_drops_places_from_before_the_wipe():
         "reset", moment, bot._clean_state(state), [], [], _record(placed)
     )
     assert code == 0, out
-    assert ("NAIL", "buy", 28, 10) in placed, (placed, out)
-    assert placed.count(("NAIL", "buy", 28, 10)) == 1, placed
+    assert ("NAIL", "buy", 28, 20) in placed, (placed, out)
+    assert placed.count(("NAIL", "buy", 28, 20)) == 1, placed
     assert "resting" not in out, out
     assert world["saved"]["tickers"]["NAIL"]["double_used"] == used
     assert not any(
@@ -1977,8 +1981,8 @@ def test_reset_drops_places_from_before_the_wipe():
     placed = []
     code, out, _world = _run("reset", moment, fresh, [], [], _record(placed))
     assert code == 0, out
-    assert ("NAIL", "buy", 28, 10) not in placed, placed
-    assert "NAIL resting buy 28 qty 10" in out
+    assert ("NAIL", "buy", 28, 20) not in placed, placed
+    assert "NAIL resting buy 28 qty 20" in out
 
     summer = _kst(2026, 7, 15, 10, 8)
     kept = bot._clean_state(state)
@@ -1988,7 +1992,7 @@ def test_reset_drops_places_from_before_the_wipe():
     placed = []
     code, out, _world = _run("reset", summer, kept, [], [], _record(placed))
     assert code == 0, out
-    assert ("NAIL", "buy", 28, 10) not in placed, placed
+    assert ("NAIL", "buy", 28, 20) not in placed, placed
 
 
 def test_intraday_ignores_places_from_before_the_wipe():
@@ -2642,13 +2646,13 @@ def test_issue_comment_artifact_beats_stale_cache():
     )
     assert code == 0, out
     assert placed == [], (placed, out)
-    assert "NAIL resting buy 28 qty 10" in out
+    assert "NAIL resting buy 28 qty 20" in out
     duplicate = []
     code, out, _world = _run(
         "intraday", moment, book, opens, fills, _record(duplicate)
     )
     assert code == 0, out
-    assert ("NAIL", "buy", 28, 10) in duplicate, duplicate
+    assert ("NAIL", "buy", 28, 20) in duplicate, duplicate
 
     old = bot._clean_state({"tickers": {}})
     assert old["saved_at"] == 0 and old["seq"] == 0
