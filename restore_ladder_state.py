@@ -1,13 +1,15 @@
 """Restore the newest ladder state from cache or a workflow artifact.
 
-An issue_comment run can place orders and upload a ladder-state artifact,
-then fail to save the Actions cache: GitHub gives that event a read-only
-cache token. The next run restores the old cache. Keeping whichever file
-was restored first repeats the orders the kick already sent.
+GitHub's default cache mode for issue_comment, and any other low-trust
+trigger, is read. actions: write does not change that. A comment can
+place orders, upload a ladder-state artifact, and still fail the cache
+save unless the job sets cache-mode: write. The next run would otherwise
+restore the old cache and repeat orders.
 
-This script loads ladder-state artifacts from recent ladder-intraday,
-ladder-reset, ladder-cancel-dup, ladder-adjust, and seed-state runs of
-every event (schedule, issue_comment, workflow_dispatch, push). It keeps
+This script loads ladder-state artifacts from the newest runs of each
+state workflow (ladder-intraday, ladder-reset, ladder-cancel-dup,
+ladder-adjust, soxl-rebuild, and seed-state), for every event. A later
+intraday upload does not hide an older run of another workflow. It keeps
 the copy whose saved_at and seq, stored inside the file, are newer. A
 successful cache restore does not win by itself.
 
@@ -40,8 +42,10 @@ _WORKFLOWS = (
 # No event= filter. issue_comment runs are included with schedule and dispatch.
 _RUN_STATUSES = ("success", "failure")
 _RUN_PAGE = 10
-_RUN_CAP = 12
-_DOWNLOAD_CAP = 12
+# Newest completed runs kept from each workflow and status. A single cap
+# across every workflow is filled by intraday and drops the latest reset.
+_PER_STATUS = 2
+_DOWNLOAD_CAP = 24
 
 
 def _saved_at(data):
@@ -133,7 +137,7 @@ def repo_artifacts_url(api, repo):
         + repo
         + "/actions/artifacts?name="
         + quote(_NAME)
-        + "&per_page=30"
+        + "&per_page=100"
     )
 
 
@@ -225,6 +229,43 @@ def _dedupe_newest(rows, limit):
     return ordered[:limit]
 
 
+def select_downloads(rows, must_run_ids, limit):
+    """Newest artifacts, always keeping one file from each must-keep run.
+
+    Input order is ignored. `limit` is how many files to return when that
+    fits the must-keep set. A must-keep run is not dropped to satisfy it,
+    so a later upload from another workflow cannot hide it. The stamp
+    inside the file, not created_at, is what later decides which copy wins.
+    """
+    must = set()
+    for run_id in must_run_ids or []:
+        if isinstance(run_id, int) and run_id > 0:
+            must.add(run_id)
+    deduped = _dedupe_newest(rows, 10**6)
+    chosen = []
+    kept_runs = set()
+    chosen_ids = set()
+    for row in deduped:
+        run_id = row.get("run_id")
+        if run_id not in must or run_id in kept_runs:
+            continue
+        kept_runs.add(run_id)
+        chosen_ids.add(row["id"])
+        chosen.append(row)
+    room = 0
+    if isinstance(limit, int) and limit > len(chosen):
+        room = limit - len(chosen)
+    for row in deduped:
+        if room < 1:
+            break
+        if row["id"] in chosen_ids:
+            continue
+        chosen.append(row)
+        chosen_ids.add(row["id"])
+        room -= 1
+    return chosen
+
+
 class _DropAuthRedirect(HTTPRedirectHandler):
     """Follow the artifact redirect without the GitHub bearer token.
 
@@ -304,7 +345,8 @@ def _download_state(fetch, url):
 def load_records(fetch, api, repo):
     """Download candidate state files. `fetch(url)` returns bytes or None."""
     rows = []
-    run_rows = []
+    must_ids = []
+    seen_runs = set()
     listed = _read_json(fetch, repo_artifacts_url(api, repo))
     if isinstance(listed, dict):
         for artifact in listed.get("artifacts") or []:
@@ -313,9 +355,12 @@ def load_records(fetch, api, repo):
                 rows.append(row)
     for url in workflow_run_urls(api, repo):
         payload = _read_json(fetch, url)
-        run_rows.extend(_run_rows(payload))
-    run_ids = newest_run_ids(run_rows, _RUN_CAP)
-    for run_id in runs_missing_artifact(run_ids, rows):
+        for run_id in newest_run_ids(_run_rows(payload), _PER_STATUS):
+            if run_id in seen_runs:
+                continue
+            seen_runs.add(run_id)
+            must_ids.append(run_id)
+    for run_id in runs_missing_artifact(must_ids, rows):
         payload = _read_json(
             fetch,
             api.rstrip("/")
@@ -332,7 +377,7 @@ def load_records(fetch, api, repo):
             if row is not None:
                 rows.append(row)
     records = []
-    for row in _dedupe_newest(rows, _DOWNLOAD_CAP):
+    for row in select_downloads(rows, must_ids, _DOWNLOAD_CAP):
         parsed = _download_state(fetch, row["download"])
         if parsed is None:
             continue

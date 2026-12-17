@@ -778,6 +778,7 @@ def test_workflows_and_restore_do_not_touch_ladder():
     assert "LADDER_MODE" not in tqqq_yml
     assert "LADDER_STATE_PATH" not in tqqq_yml
     assert "actions/cache/restore@v4" in tqqq_yml
+    assert "cache-mode: write" in tqqq_yml
     assert "sleep 30" in tqqq_yml
     assert "restore_token.py" in tqqq_yml
     assert "name: nhplug-token" in tqqq_yml

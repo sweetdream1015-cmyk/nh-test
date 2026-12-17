@@ -924,6 +924,7 @@ def test_workflow_is_separate():
     assert "path: .kodex-cc-state" in text
     assert "name: kodex-cc-state" in text
     assert "restore_kodex_cc_state.py" in text
+    assert "cache-mode: write" in text
     assert "kodex_cc_bot.py" in text
     assert "ladder-bot" not in text
     assert "path: .ladder-state" not in text

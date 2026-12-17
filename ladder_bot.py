@@ -31,10 +31,11 @@ or `reset premarket` runs this reset for the slot the clock is in.
 `day` is the 09:10 slot and `premarket` is the 17:10 slot. A bare
 `reset` uses whichever of those is open. The slot's reset_done mark
 makes a second run the same day log OK skip and send nothing. The
-comment run saves state in the ladder-state artifact, because an
-issue comment cannot write the Actions cache. Each save stores saved_at
-and seq. The next run keeps the copy with the greater stamp, so that
-artifact wins when the cache was not updated.
+comment run saves state in the ladder-state artifact. GitHub's default
+cache mode for an issue comment is read, and the workflow sets
+cache-mode write so that owner job can save the cache as well. Each
+save stores saved_at and seq. The next run keeps the copy with the
+greater stamp, so the artifact still wins when the cache was not updated.
 A cron whose US session date is a full-day NYSE holiday logs
 "skip: market holiday" and does not cancel or place. The date is the
 America/New_York session for that clock: the ET calendar date, or the

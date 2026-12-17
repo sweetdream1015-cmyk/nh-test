@@ -48,6 +48,12 @@ jobs:
       startsWith(github.event.comment.body, 'tqqq-reset'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # issue_comment defaults to a read-only Actions cache. actions: write
+    # does not change that. This job runs only for the repository owner,
+    # and cache-mode write is what lets it save state after a comment.
+    # The shared NH token step stays restore-only, so this job does not
+    # publish an older copy over a token the ladder just saved.
+    cache-mode: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -62,7 +68,7 @@ jobs:
           restore-keys: |
             nhplug-token-
 
-      # Comment runs cannot save the cache. Reuse the newer token file.
+      # If the cache save is denied, reuse the newer token file.
       - name: Restore saved access token
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -85,8 +91,8 @@ jobs:
           restore-keys: |
             tqqq-state-
 
-      # Cache saves are read-only for issue_comment. The artifact below
-      # still uploads, and the next run keeps the newer saved_at/seq.
+      # If the cache save is denied, the artifact below still uploads and
+      # the next run keeps the newer saved_at/seq.
       - name: Restore tqqq state artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}
