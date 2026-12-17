@@ -60,6 +60,10 @@ jobs:
       github.event.comment.body == 'kodex')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # issue_comment defaults to a read-only Actions cache. actions: write
+    # does not change that. This job runs only for the repository owner,
+    # and cache-mode write is what lets it save state after a comment.
+    cache-mode: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -86,8 +90,8 @@ jobs:
           restore-keys: |
             kodex-cc-state-
 
-      # Cache saves are read-only for issue_comment. The artifact below
-      # still uploads, and the next run keeps the newer saved_at.
+      # If the cache save is denied, the artifact below still uploads and
+      # the next run keeps the newer saved_at.
       - name: Restore kodex state artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}

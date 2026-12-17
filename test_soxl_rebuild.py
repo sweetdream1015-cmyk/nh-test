@@ -222,6 +222,7 @@ def test_dry_rebuild_keeps_36_30_despite_the_30_fill():
     assert "startsWith(github.event.comment.body, 'soxl-rebuild')" in text
     assert "github.event.issue.number == 18" in text
     assert "LADDER_MODE: soxl-rebuild" in text
+    assert "cache-mode: write" in text
 
 
 def test_live_rebuild_cancels_only_soxl_ladder_orders():

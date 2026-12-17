@@ -1,10 +1,11 @@
 """Restore the newest NH access token from cache or an nhplug-token artifact.
 
-An issue_comment run cannot save the Actions cache, so a token minted
-during a comment would be lost and the next run would mint again. That
-second mint revokes the token the other job is using. This keeps the
-copy whose saved_at is newer. Prints OK cache, OK restore, or OK none.
-Does not print the token.
+An issue_comment run cannot save the Actions cache unless the job sets
+cache-mode: write. A token minted during a comment would otherwise be
+lost and the next run would mint again. That second mint revokes the
+token the other job is using. This keeps the copy whose saved_at is
+newer, including one uploaded by the KODEX ladder. Prints OK cache,
+OK restore, or OK none. Does not print the token.
 """
 
 import os
@@ -21,6 +22,7 @@ _WORKFLOWS = (
     "ladder-adjust.yml",
     "soxl-rebuild.yml",
     "tqqq-exception.yml",
+    "kodex-cc-ladder.yml",
 )
 
 

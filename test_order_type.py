@@ -13,6 +13,7 @@ import gb_readonly_check as gb
 import ladder_bot as bot
 import ladder_dryrun as ladders
 import restore_ladder_state as restore
+import restore_token
 
 _ORIG_NOW = bot._now_kst
 _ORIG_BLOCKED = bot._orders_blocked
@@ -2534,7 +2535,7 @@ def test_issue_comment_artifact_beats_stale_cache():
 
     def fetch(url):
         seen.append(url)
-        if url.endswith("/artifacts?name=ladder-state&per_page=30"):
+        if url.endswith("/artifacts?name=ladder-state&per_page=100"):
             return json.dumps(
                 {
                     "artifacts": [
@@ -2674,6 +2675,126 @@ def test_issue_comment_artifact_beats_stale_cache():
         ).read()
         assert "actions: write" in text
         assert "restore_ladder_state.py" in text
+        if name in (
+            "ladder-intraday.yml",
+            "ladder-reset.yml",
+            "ladder-cancel-dup.yml",
+        ):
+            assert "cache-mode: write" in text
+
+
+def test_later_uploads_do_not_hide_another_workflows_state():
+    """Twelve newer intraday artifacts must not hide a reset with a higher stamp.
+
+    The repo list can omit the reset. A newest-run cap filled by intraday
+    would never ask for that reset. The reset run is still fetched, and
+    saved_at decides.
+    """
+    stale = {"saved_at": 100, "seq": 1}
+    fresh = {"saved_at": 500, "seq": 9}
+    stale_zip = _zip_state(stale)
+    fresh_zip = _zip_state(fresh)
+    intraday = []
+    for index in range(12):
+        intraday.append(
+            {
+                "id": 1000 + index,
+                "name": "ladder-state",
+                "expired": False,
+                "created_at": "2026-12-17T01:%02d:00Z" % (10 + index),
+                "archive_download_url": "https://example.test/intra-%d.zip" % index,
+                "workflow_run": {"id": 8000 + index},
+            }
+        )
+
+    def fetch(url):
+        if "artifacts?name=ladder-state&per_page=100" in url:
+            return json.dumps({"artifacts": intraday}).encode()
+        if (
+            "/workflows/ladder-intraday.yml/runs?" in url
+            and "status=success" in url
+        ):
+            runs = [
+                {
+                    "id": 8000 + index,
+                    "created_at": "2026-12-17T01:%02d:00Z" % (10 + index),
+                }
+                for index in range(12)
+            ]
+            return json.dumps({"workflow_runs": runs}).encode()
+        if "/workflows/ladder-reset.yml/runs?" in url and "status=success" in url:
+            return json.dumps(
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 49948099182,
+                            "created_at": "2026-12-17T00:10:00Z",
+                        }
+                    ]
+                }
+            ).encode()
+        if url.endswith("/actions/runs/49948099182/artifacts?per_page=20"):
+            return json.dumps(
+                {
+                    "artifacts": [
+                        {
+                            "id": 17068282484,
+                            "name": "ladder-state",
+                            "expired": False,
+                            "created_at": "2026-12-17T00:16:00Z",
+                            "archive_download_url": "https://example.test/reset.zip",
+                            "workflow_run": {"id": 49948099182},
+                        }
+                    ]
+                }
+            ).encode()
+        if url.startswith("https://example.test/intra-"):
+            return stale_zip
+        if url == "https://example.test/reset.zip":
+            return fresh_zip
+        if "/runs?" in url:
+            return b'{"workflow_runs":[]}'
+        return None
+
+    records = restore.load_records(fetch, "https://api.github.com", "o/r")
+    choice, raw = restore.choose_state(stale, records)
+    assert choice == "artifact"
+    loaded = json.loads(raw.decode())
+    assert loaded["saved_at"] == 500
+    assert loaded["seq"] == 9
+
+    rows = [
+        {
+            "id": 1,
+            "created_at": "2026-12-17T00:16:00Z",
+            "run_id": 50,
+            "download": "reset",
+        },
+        {
+            "id": 2,
+            "created_at": "2026-12-17T03:00:00Z",
+            "run_id": 51,
+            "download": "a",
+        },
+        {
+            "id": 3,
+            "created_at": "2026-12-17T02:00:00Z",
+            "run_id": 52,
+            "download": "b",
+        },
+        {
+            "id": 4,
+            "created_at": "2026-12-17T01:00:00Z",
+            "run_id": 53,
+            "download": "c",
+        },
+    ]
+    assert [row["id"] for row in restore.select_downloads(rows, {50}, 2)] == [1, 2]
+    kept = [row["id"] for row in restore.select_downloads(rows, {50, 53}, 1)]
+    assert kept == [4, 1]
+    assert "kodex-cc-ladder.yml" in restore_token._WORKFLOWS
+    assert "tqqq-exception.yml" in restore_token._WORKFLOWS
+    assert "ladder-reset.yml" in restore_token._WORKFLOWS
 
 
 def test_prefer_newer_state_and_cancel_workflow():
@@ -3510,6 +3631,7 @@ def main():
         test_cancel_dup_cancels_only_the_newest_extra()
         test_missed_reset_heals_and_comment_is_idempotent()
         test_issue_comment_artifact_beats_stale_cache()
+        test_later_uploads_do_not_hide_another_workflows_state()
         test_prefer_newer_state_and_cancel_workflow()
         test_http_error_names_the_endpoint()
         test_invalid_cached_token_is_replaced()

@@ -35,6 +35,10 @@ jobs:
       startsWith(github.event.comment.body, 'cancel-dup')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # issue_comment defaults to a read-only Actions cache. actions: write
+    # does not change that. This job runs only for the repository owner,
+    # and cache-mode write is what lets it save state after a comment.
+    cache-mode: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -61,8 +65,8 @@ jobs:
           restore-keys: |
             ladder-state-
 
-      # A cancel-dup comment cannot save the cache. Keep the newer stamp
-      # inside the state, including an artifact from another event.
+      # If the cache save is denied, keep the newer stamp inside the state,
+      # including an artifact from another event.
       - name: Restore ladder state artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}

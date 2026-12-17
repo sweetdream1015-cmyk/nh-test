@@ -74,6 +74,10 @@ jobs:
       startsWith(github.event.comment.body, 'kick'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # issue_comment defaults to a read-only Actions cache. actions: write
+    # does not change that. This job runs only for the repository owner,
+    # and cache-mode write is what lets it save state after a comment.
+    cache-mode: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -100,9 +104,9 @@ jobs:
           restore-keys: |
             ladder-state-
 
-      # Cache mode is read for issue_comment, so a kick cannot save the cache.
-      # actions: write does not change that. The script loads ladder-state
-      # artifacts from every event and keeps the newer saved_at/seq.
+      # actions: write does not grant cache writes. cache-mode: write does.
+      # If a save is still denied, load ladder-state artifacts from every
+      # event and keep the newer saved_at/seq.
       - name: Restore ladder state artifact
         env:
           GITHUB_TOKEN: ${{ github.token }}
