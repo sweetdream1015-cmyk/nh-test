@@ -10,8 +10,9 @@ Call pattern matches gb_readonly_check.py:
 - POST /gbstock/inquiry/v1/balance (Output_1, not printed)
 - POST /gbstock/inquiry/v1/unexecuted ost_cns_dit 2 (Output_0)
 
-Unexecuted Output_0 uses iem_cd for the instrument, oss_sby_dit_cd
-(1 sell, 2 buy), fc_orr_uit_pr, orr_qty, and ny_cns_orr_qty.
+Unexecuted Output_0 uses iem_cd for the instrument, the side code
+(1 sell, 2 buy) on oss_sby_dit_cd or sby_dit_cd, fc_orr_uit_pr, orr_qty,
+and ny_cns_orr_qty. Quantities may be double(21.6), including "20.000000".
 """
 
 import os
@@ -241,8 +242,18 @@ def _identify(row):
     return ""
 
 
+def _side_value(row):
+    """Side code from either unexecuted field name. Blank legacy does not hide the new name."""
+    return gb.row_value(row, "oss_sby_dit_cd", "sby_dit_cd")
+
+
+def _status_value(row):
+    """Order status from either unexecuted field name."""
+    return gb.row_value(row, "oss_ato_orr_sts_cd", "ato_orr_sts_cd")
+
+
 def _side(row):
-    raw = row.get("oss_sby_dit_cd")
+    raw = _side_value(row)
     if isinstance(raw, float) and raw.is_integer():
         raw = int(raw)
     code = _text(raw).lstrip("0")
@@ -444,13 +455,9 @@ def main():
     unexecuted = gb._paged(
         "unexecuted",
         gb.UNEXECUTED_URL,
-        {
-            "orr_dt": datetime.now(gb._KST).strftime("%Y%m%d"),
-            "act_no": account,
-            "oss_sby_dit_cd": "0",
-            "sot_dit": "0",
-            "ost_cns_dit": "2",
-        },
+        gb.unexecuted_input(
+            account, datetime.now(gb._KST).strftime("%Y%m%d"), "2"
+        ),
         "Output_0",
     )
     if unexecuted is None:

@@ -114,13 +114,15 @@ Spec fields used:
   the first type-01 row. No match places nothing.
 - POST /gbstock/inquiry/v1/unexecuted
   open rows: ost_cns_dit 2; executions: ost_cns_dit 1
-  oss_sby_dit_cd 1 sell / 2 buy, fc_orr_uit_pr, orr_qty, ny_cns_orr_qty,
-  cns_qty, orr_no, orr_dt, fc_sec_trd_nat_cd
+  Side code 1 sell / 2 buy is oss_sby_dit_cd before 2026-12-20 11:00 KST
+  and sby_dit_cd from then. Responses accept either name. Status is
+  oss_ato_orr_sts_cd or ato_orr_sts_cd. Also fc_orr_uit_pr, orr_qty,
+  ny_cns_orr_qty, cns_qty, orr_no, orr_dt, fc_sec_trd_nat_cd.
   The 2026-11-19 spec adds optional ove_qty_dit_cd (해외주식수량구분코드,
   length 1) with no listed values. It is not sent: a guessed code could
-  hide open orders. Rows may be Output_0 or a later Output_N list, and
-  quantities may be fractional. A reply that is not that shape is a
-  failure, not an empty book.
+  hide open orders. Rows may be Output_0 or a later Output_N list.
+  From 2026-12-20 quantities are double(21.6) and may be decimal strings.
+  A reply that is not that shape is a failure, not an empty book.
   Open orders are read for KST today, the US Eastern date, and the
   previous four weekdays. A blank remaining quantity is not zero.
 - POST /gbstock/order/v1/buy and /sell
@@ -741,10 +743,13 @@ def intraday_adds(ticker, open_orders, fills, mult):
 
 
 def _fill_key(ticker, row):
+    # The side code text is the same whether the broker sends the legacy
+    # name or the 2026-12-20 name. _text is unchanged, so an existing key
+    # still matches.
     raw = "|".join(
         (
             ticker,
-            ladders._text(row.get("oss_sby_dit_cd")),
+            ladders._text(ladders._side_value(row)),
             ladders._text(row.get("orr_dt")),
             ladders._text(row.get("orr_no")),
         )
@@ -761,7 +766,7 @@ def _parse_row(row):
         return None
     price = ladders._float(row.get("fc_orr_uit_pr"))
     qty = ladders._open_qty(row)
-    status = ladders._text(row.get("oss_ato_orr_sts_cd"))
+    status = ladders._text(ladders._status_value(row))
     filled = ladders._float(row.get("cns_qty"))
     cancelled = ladders._float(row.get("can_qty"))
     ordered = ladders._blank_number(row.get("orr_qty"))
@@ -1245,7 +1250,10 @@ def _pages(url, body, block):
             extra["cts"] = cts
             if flag:
                 extra["cts_flag"] = flag
-        status, headers, payload = gb._post_bearer(url, gb._json_body(body), extra)
+        if url == gb.UNEXECUTED_URL:
+            status, headers, payload = gb._post_unexecuted(body, extra, url=url)
+        else:
+            status, headers, payload = gb._post_bearer(url, gb._json_body(body), extra)
         if status != 200 or not isinstance(payload, dict):
             _note_fail("unexecuted", status, payload, _http_date(body))
             return None
@@ -1352,23 +1360,28 @@ _last_open_inquiry = {"dates": [], "drops": []}
 
 
 def _inquiry(account, now_kst, kind):
+    dates = _dates(now_kst) if kind == "open" else _fill_dates(now_kst)
+    required = _required_open_dates(now_kst) if kind == "open" else set(dates)
+    previous_clock = gb._inquiry_clock
+    gb._inquiry_clock = now_kst
+    try:
+        return _inquiry_dates(account, kind, dates, required)
+    finally:
+        gb._inquiry_clock = previous_clock
+
+
+def _inquiry_dates(account, kind, dates, required):
     global _last_open_inquiry
     merged = []
     seen = set()
     drops = []
     queried = []
-    dates = _dates(now_kst) if kind == "open" else _fill_dates(now_kst)
-    required = _required_open_dates(now_kst) if kind == "open" else set(dates)
     for orr_dt in dates:
         rows = _pages(
             gb.UNEXECUTED_URL,
-            {
-                "orr_dt": orr_dt,
-                "act_no": account,
-                "oss_sby_dit_cd": "0",
-                "sot_dit": "0",
-                "ost_cns_dit": "2" if kind == "open" else "1",
-            },
+            gb.unexecuted_input(
+                account, orr_dt, "2" if kind == "open" else "1"
+            ),
             "Output_0",
         )
         if rows is None:
@@ -1682,7 +1695,13 @@ def _positive_qty(qty):
 
 
 def _share_count(qty):
-    """Whole shares. Zero when `qty` is missing, negative, or not a number."""
+    """Whole shares. Zero when `qty` is missing, negative, or not a whole share.
+
+    double(21.6) quantities may be a float or a decimal string such as
+    "20.000000". A fractional share still counts as zero.
+    """
+    if isinstance(qty, str):
+        qty = ladders._float(qty)
     if not _positive_qty(qty):
         return 0
     whole = int(round(float(qty)))
