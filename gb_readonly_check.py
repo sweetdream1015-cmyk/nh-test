@@ -11,8 +11,13 @@ Response blocks (openapi field names, not inferred):
   (not printed). Holdings rows are Output_1[] and iem_cd is the ticker.
   The spec omits a block when it has no rows, so a missing Output_1 is
   zero holdings. Output_1 present but not an array is a missing block.
+  The 2026-12-20 balance request is unchanged. This check does not read
+  the renamed balance fields (sll_pbl_qty1, krw_abk_amt1).
 - POST /gbstock/inquiry/v1/unexecuted: Output_0[] with iem_cd and
   fc_sec_trd_nat_cd. Same absent-block rule. ost_cns_dit "2" is unexecuted.
+  Before 2026-12-20 11:00 KST the side field is oss_sby_dit_cd. From that
+  time it is sby_dit_cd. Responses are read under both names. Quantities
+  are double(21.6) and may be decimal strings.
 - gbstock schemas name the status envelope message.msg_code / message.usr_msg.
   rsp_cd / rsp_msg are the common and x-response-status fields. Printed
   status uses rsp_cd / rsp_msg when present, otherwise those message fields.
@@ -40,6 +45,26 @@ TICKERS = ("NAIL", "SOXL", "KORU")
 MIN_INTERVAL = 0.3
 _CONTINUE = {"00165", "00218"}
 _KST = timezone(timedelta(hours=9))
+# New overseas inquiry spec is active from 2026-12-20 11:00 KST
+# (02:00 UTC), after the 03:00–11:00 KST maintenance window.
+_INQUIRY_CUTOVER = datetime(2026, 12, 20, 11, 0, tzinfo=_KST)
+# Read-only empty-book probe, for a switch slightly before or after the outage.
+# Friday Dec 18 stays on the legacy field with no extra call.
+_FALLBACK_WINDOW_START = datetime(2026, 12, 19, 12, 0, tzinfo=_KST)
+_FALLBACK_WINDOW_END = datetime(2026, 12, 21, 18, 0, tzinfo=_KST)
+_SPEC_LEGACY = "legacy"
+_SPEC_NEW = "new"
+_SPEC_ENV = "NH_GB_INQUIRY_SPEC"
+# Set only after a read-only unexecuted call succeeds on the other spec.
+_learned_inquiry_spec = ""
+# Set by an inquiry for the dates it is reading. None follows the wall clock.
+_inquiry_clock = None
+_SIDE_MARKERS = (
+    "oss_sby_dit_cd",
+    "sby_dit_cd",
+    "해외증권매매구분",
+    "매매구분코드",
+)
 
 _last_call = 0.0
 _secrets = []
@@ -54,6 +79,100 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _as_kst(now):
+    if now is None:
+        now = _inquiry_clock
+    if now is None:
+        return datetime.now(_KST)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=_KST)
+    return now.astimezone(_KST)
+
+
+def _forced_inquiry_spec():
+    raw = os.environ.get(_SPEC_ENV, "")
+    if not isinstance(raw, str):
+        return ""
+    raw = raw.strip().lower()
+    if raw in (_SPEC_LEGACY, _SPEC_NEW):
+        return raw
+    return ""
+
+
+def _clear_learned_inquiry_spec():
+    global _learned_inquiry_spec
+    _learned_inquiry_spec = ""
+
+
+def inquiry_spec(now=None):
+    """legacy before the cutover, new from 2026-12-20 11:00 KST.
+
+    NH_GB_INQUIRY_SPEC=legacy|new forces a spec when NH switches early
+    or late. A spec learned from a successful read-only retry wins over
+    the clock for the rest of this process, and loses to the env var.
+    """
+    forced = _forced_inquiry_spec()
+    if forced:
+        return forced
+    if _learned_inquiry_spec in (_SPEC_LEGACY, _SPEC_NEW):
+        return _learned_inquiry_spec
+    if _as_kst(now) >= _INQUIRY_CUTOVER:
+        return _SPEC_NEW
+    return _SPEC_LEGACY
+
+
+def _side_field(spec):
+    if spec == _SPEC_NEW:
+        return "sby_dit_cd"
+    return "oss_sby_dit_cd"
+
+
+def _other_spec(spec):
+    if spec == _SPEC_NEW:
+        return _SPEC_LEGACY
+    return _SPEC_NEW
+
+
+def _in_fallback_window(now=None):
+    moment = _as_kst(now)
+    return _FALLBACK_WINDOW_START <= moment < _FALLBACK_WINDOW_END
+
+
+def unexecuted_input(account, orr_dt, ost_cns_dit, now=None):
+    """Input_0 for /gbstock/inquiry/v1/unexecuted. One side field only."""
+    body = {
+        "orr_dt": orr_dt,
+        "act_no": account,
+        "sot_dit": "0",
+        "ost_cns_dit": ost_cns_dit,
+    }
+    body[_side_field(inquiry_spec(now))] = "0"
+    return body
+
+
+def row_value(row, *names):
+    """First non-blank field. A blank is kept only when every name is blank."""
+    if not isinstance(row, dict):
+        return None
+    blank = None
+    saw_blank = False
+    for name in names:
+        if name not in row:
+            continue
+        value = row.get(name)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            if not saw_blank:
+                blank = value
+                saw_blank = True
+            continue
+        return value
+    if saw_blank:
+        return blank
+    return None
 
 
 def _throttle():
@@ -324,11 +443,20 @@ def _list_rows(payload, block_name):
     return None, "badtype"
 
 
-# Order/fill rows. The 2026-11-19 gbstock spec still names these on
-# Output_0. Output_0 may be one object, and a later Output_N may be the
-# list (the same envelope as balance). A row is an order only when it
-# carries one of these spec fields.
-_ORDER_FIELDS = ("iem_cd", "orr_no", "ny_cns_orr_qty", "orr_qty", "oss_sby_dit_cd")
+# Order/fill rows. Output_0 may be one object, and a later Output_N may
+# be the list (the same envelope as balance). A row is an order only
+# when it carries one of these spec fields. The 2026-12-20 rename keeps
+# both the legacy and the new side and status names.
+_ORDER_FIELDS = (
+    "iem_cd",
+    "orr_no",
+    "ny_cns_orr_qty",
+    "orr_qty",
+    "oss_sby_dit_cd",
+    "sby_dit_cd",
+    "oss_ato_orr_sts_cd",
+    "ato_orr_sts_cd",
+)
 
 
 def _order_like(row):
@@ -400,6 +528,150 @@ def _order_rows(payload, block_name):
     return [], "absent"
 
 
+def _response_text(payload):
+    """Status text used to recognize a side-field rejection. Not printed."""
+    if not isinstance(payload, dict):
+        return ""
+    parts = []
+    rsp_cd, rsp_msg = _rsp(payload)
+    if rsp_cd:
+        parts.append(rsp_cd)
+    if rsp_msg:
+        parts.append(rsp_msg)
+    message = payload.get("message")
+    if isinstance(message, dict):
+        for key in ("msg_code", "usr_msg"):
+            value = message.get(key)
+            if isinstance(value, str):
+                parts.append(value)
+    for key in ("error", "error_description"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+    return " ".join(parts)
+
+
+def _mentions_side_field(payload):
+    text = _response_text(payload)
+    lowered = text.lower()
+    for marker in _SIDE_MARKERS:
+        if marker in text or marker.lower() in lowered:
+            return True
+    return False
+
+
+def _book_parts(payload):
+    if not isinstance(payload, dict):
+        return None, "missing"
+    return _order_rows(payload, "Output_0")
+
+
+def _book_usable(status, payload):
+    if status != 200:
+        return False
+    page, state = _book_parts(payload)
+    if page is None or state in ("badtype", "missing"):
+        return False
+    if page:
+        return True
+    if state == "ok":
+        return True
+    if state == "absent":
+        return _empty_ok(_rsp(payload)[1])
+    return False
+
+
+def _rewrite_side_field(input0, spec):
+    body = dict(input0) if isinstance(input0, dict) else {}
+    value = "0"
+    for name in ("oss_sby_dit_cd", "sby_dit_cd"):
+        if name in body and body[name] not in (None, ""):
+            value = body[name]
+            break
+    body.pop("oss_sby_dit_cd", None)
+    body.pop("sby_dit_cd", None)
+    body[_side_field(spec)] = value
+    return body
+
+
+def _should_try_alternate(status, payload):
+    """One read-only retry when the side field name may be the one NH rejected.
+
+    A usable book is not retried. Token rejection is not retried. An empty
+    alternate book is accepted only when this response names the side field,
+    so a generic 400 cannot be turned into "no open orders".
+    """
+    if _token_rejected(status, payload):
+        return False
+    if _book_usable(status, payload):
+        return False
+    if _mentions_side_field(payload):
+        return True
+    return status in (400, 422)
+
+
+def _alternate_acceptable(status, payload, named):
+    if not _book_usable(status, payload):
+        return False
+    page, _state = _book_parts(payload)
+    if page:
+        return True
+    return bool(named)
+
+
+def _empty_book(status, payload):
+    if not _book_usable(status, payload):
+        return False
+    page, _state = _book_parts(payload)
+    return not page
+
+
+def _learn_inquiry_spec(spec):
+    global _learned_inquiry_spec
+    if spec in (_SPEC_LEGACY, _SPEC_NEW):
+        _learned_inquiry_spec = spec
+
+
+def _post_unexecuted(input0, extra, now=None, url=None):
+    """POST unexecuted with the active side field.
+
+    Inquiry only. On a schema rejection, try the other side field once.
+    A generic failure is never turned into an empty book. Through
+    2026-12-21 18:00 KST, a first page that says there are no rows is
+    checked once against the other spec and kept only when that call
+    returns rows. Orders are never sent here.
+    """
+    target = url or UNEXECUTED_URL
+    spec = inquiry_spec(now)
+    status, headers, payload = _post_bearer(
+        target, _json_body(_rewrite_side_field(input0, spec)), extra
+    )
+    if _forced_inquiry_spec():
+        return status, headers, payload
+    other = _other_spec(spec)
+    if _should_try_alternate(status, payload):
+        named = _mentions_side_field(payload)
+        alt_status, alt_headers, alt_payload = _post_bearer(
+            target, _json_body(_rewrite_side_field(input0, other)), extra
+        )
+        if _alternate_acceptable(alt_status, alt_payload, named):
+            _learn_inquiry_spec(other)
+            return alt_status, alt_headers, alt_payload
+        return status, headers, payload
+    # A wrong field that still answers "no rows" must not be treated as an
+    # empty book. Only the first page is probed, and only rows are accepted.
+    if extra or not _empty_book(status, payload) or not _in_fallback_window(now):
+        return status, headers, payload
+    alt_status, alt_headers, alt_payload = _post_bearer(
+        target, _json_body(_rewrite_side_field(input0, other)), extra
+    )
+    page, _state = _book_parts(alt_payload)
+    if alt_status == 200 and page:
+        _learn_inquiry_spec(other)
+        return alt_status, alt_headers, alt_payload
+    return status, headers, payload
+
+
 def _needs_next(flag, cts, rsp_cd, prev_cts):
     if not cts or (prev_cts is not None and cts == prev_cts):
         return False
@@ -421,7 +693,10 @@ def _paged(name, url, input0, block_name):
             extra["cts"] = cts
             if flag:
                 extra["cts_flag"] = flag
-        status, headers, payload = _post_bearer(url, _json_body(input0), extra)
+        if url == UNEXECUTED_URL:
+            status, headers, payload = _post_unexecuted(input0, extra)
+        else:
+            status, headers, payload = _post_bearer(url, _json_body(input0), extra)
         if status is None:
             print(f"{name} request failed")
             return None
@@ -502,8 +777,16 @@ def _num(value):
     return _redact(text)
 
 
-# oss_sby_dit_cd on the unexecuted request and Output_0: 1.매도 2.매수
+# Side code on unexecuted Output_0: 1.매도 2.매수. The field is
+# oss_sby_dit_cd before 2026-12-20 11:00 KST and sby_dit_cd after.
 _SIDE = {"1": "sell", "2": "buy"}
+
+
+def _shown_code(row, *names):
+    raw = row_value(row, *names)
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)
+    return _code(raw)
 
 
 def _print_unexecuted(rows):
@@ -527,9 +810,9 @@ def _print_unexecuted(rows):
         if not isinstance(row, dict):
             continue
         symbol = _redact(_ticker(row) or "(blank)")
-        side = _code(row.get("oss_sby_dit_cd"))
+        side = _shown_code(row, "oss_sby_dit_cd", "sby_dit_cd")
         side_name = _SIDE.get(side, "")
-        status = _code(row.get("oss_ato_orr_sts_cd"))
+        status = _shown_code(row, "oss_ato_orr_sts_cd", "ato_orr_sts_cd")
         qty = _num(row.get("orr_qty"))
         rem = _num(row.get("ny_cns_orr_qty"))
         price = _num(row.get("fc_orr_uit_pr"))
@@ -604,13 +887,7 @@ def main():
     unexecuted = _paged(
         "unexecuted",
         UNEXECUTED_URL,
-        {
-            "orr_dt": order_date,
-            "act_no": account,
-            "oss_sby_dit_cd": "0",
-            "sot_dit": "0",
-            "ost_cns_dit": "2",
-        },
+        unexecuted_input(account, order_date, "2"),
         "Output_0",
     )
     if unexecuted is None:

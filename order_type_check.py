@@ -153,16 +153,19 @@ def report(rows):
 def _open_rows(account, now_kst):
     merged = []
     seen = set()
+    previous_clock = gb._inquiry_clock
+    gb._inquiry_clock = now_kst
+    try:
+        return _open_rows_at(account, now_kst, merged, seen)
+    finally:
+        gb._inquiry_clock = previous_clock
+
+
+def _open_rows_at(account, now_kst, merged, seen):
     for orr_dt in bot._dates(now_kst):
         rows = bot._pages(
             gb.UNEXECUTED_URL,
-            {
-                "orr_dt": orr_dt,
-                "act_no": account,
-                "oss_sby_dit_cd": "0",
-                "sot_dit": "0",
-                "ost_cns_dit": "2",
-            },
+            gb.unexecuted_input(account, orr_dt, "2"),
             "Output_0",
         )
         if rows is None:
